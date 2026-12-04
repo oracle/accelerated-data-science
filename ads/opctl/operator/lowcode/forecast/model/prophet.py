@@ -317,22 +317,25 @@ class ProphetOperatorModel(ForecastOperatorBaseModel):
 
     def explain_model(self):
         self.local_explanation = {}
+        self.global_explanation = {}
+        self.formatted_global_explanation = None
+        self.formatted_local_explanation = None
         global_expl = []
-
         for s_id, expl_df in self.explanations_info.items():
-            # Local Expl
-            self.local_explanation[s_id] = self.get_horizon(expl_df)
-            self.local_explanation[s_id]["Series"] = s_id
-            self.local_explanation[s_id].index.rename(self.dt_column_name, inplace=True)
-            # Global Expl
-            g_expl = self.drop_horizon(expl_df).mean()
-            g_expl.name = s_id
-            global_expl.append(np.abs(g_expl))
-        self.global_explanation = pd.concat(global_expl, axis=1)
-        self.formatted_global_explanation = (
-            self.global_explanation / self.global_explanation.sum(axis=0) * 100
-        )
-        self.formatted_local_explanation = pd.concat(self.local_explanation.values())
+            if self.spec.generate_local_explanations:
+                local = self.get_horizon(expl_df).copy()
+                local["Series"] = s_id
+                local.index.rename(self.dt_column_name, inplace=True)
+                self.local_explanation[s_id] = local
+            if self.spec.generate_global_explanations:
+                g_expl = self.drop_horizon(expl_df).mean()
+                g_expl.name = s_id
+                global_expl.append(np.abs(g_expl))
+        if global_expl:
+            self.global_explanation = pd.concat(global_expl, axis=1)
+            self.formatted_global_explanation = self.global_explanation / self.global_explanation.sum(axis=0) * 100
+        if self.local_explanation:
+            self.formatted_local_explanation = pd.concat(self.local_explanation.values())
 
     def _generate_report(self):
         import report_creator as rc
@@ -415,10 +418,10 @@ class ProphetOperatorModel(ForecastOperatorBaseModel):
                 global_explanation_section, local_explanation_section = self.generate_explanation_report_from_data()
 
                 # Append the global explanation text and section to the "all_sections" list
-                all_sections = all_sections + [
-                    global_explanation_section,
-                    local_explanation_section,
-                ]
+                all_sections.extend(
+                    section for section in (global_explanation_section, local_explanation_section)
+                    if section is not None
+                )
             except Exception as e:
                 # Do not fail the whole run due to explanations failure
                 logger.warning(f"Failed to generate Explanations with error: {e}.")

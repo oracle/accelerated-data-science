@@ -36,6 +36,8 @@ AUTOMLX_DEFAULT_SCORE_METRIC = ['neg_sym_mean_abs_percent_error',
 class AutoMLXOperatorModel(ForecastOperatorBaseModel):
     """Class representing AutoMLX operator model."""
 
+    supports_automlx_explanations = True
+
     def __init__(self, config: ForecastOperatorConfig, datasets: ForecastDatasets):
         super().__init__(config, datasets)
         self.global_explanation = {}
@@ -264,72 +266,8 @@ class AutoMLXOperatorModel(ForecastOperatorBaseModel):
             try:
                 # If the key is present, call the "explain_model" method
                 self.explain_model()
-
-                global_explanation_section = None
-                # Convert the global explanation data to a DataFrame
-                global_explanation_df = pd.DataFrame(self.global_explanation)
-
-                self.formatted_global_explanation = (
-                    global_explanation_df / global_explanation_df.sum(axis=0) * 100
-                )
-
-                self.formatted_global_explanation.rename(
-                    columns={
-                        self.spec.datetime_column.name: ForecastOutputColumns.DATE
-                    },
-                    inplace=True,
-                )
-
-                aggregate_local_explanations = pd.DataFrame()
-                for s_id, local_ex_df in self.local_explanation.items():
-                    local_ex_df_copy = local_ex_df.copy()
-                    local_ex_df_copy["Series"] = s_id
-                    aggregate_local_explanations = pd.concat(
-                        [aggregate_local_explanations, local_ex_df_copy], axis=0
-                    )
-                self.formatted_local_explanation = aggregate_local_explanations
-
-                if not self.target_cat_col:
-                    self.formatted_global_explanation = (
-                        self.formatted_global_explanation.rename(
-                            {"Series 1": self.original_target_column},
-                            axis=1,
-                        )
-                    )
-                    self.formatted_local_explanation.drop(
-                        "Series", axis=1, inplace=True
-                    )
-
-                # Create a markdown section for the global explainability
-                global_explanation_section = rc.Block(
-                    rc.Heading("Global Explanation of Models", level=2),
-                    rc.Text(
-                        "The following tables provide the feature attribution for the global explainability."
-                    ),
-                    rc.DataTable(self.formatted_global_explanation, index=True),
-                )
-
-                blocks = [
-                    rc.DataTable(
-                        local_ex_df.div(local_ex_df.abs().sum(axis=1), axis=0) * 100,
-                        label=s_id if self.target_cat_col else None,
-                        index=True,
-                    )
-                    for s_id, local_ex_df in self.local_explanation.items()
-                ]
-                local_explanation_section = rc.Block(
-                    rc.Heading("Local Explanation of Models", level=2),
-                    rc.Select(blocks=blocks) if len(blocks) > 1 else blocks[0],
-                )
-
-                # Append the global explanation text and section to the "other_sections" list
-                if global_explanation_section:
-                    other_sections.append(global_explanation_section)
-
-                # Append the local explanation text and section to the "other_sections" list
-                other_sections = other_sections + [
-                    local_explanation_section,
-                ]
+                sections = self.generate_explanation_report_from_data(normalize_local=True)
+                other_sections.extend(section for section in sections if section is not None)
             except Exception as e:
                 logger.warning(f"Failed to generate Explanations with error: {e}.")
                 logger.debug(f"Full Traceback: {traceback.format_exc()}")
@@ -416,114 +354,78 @@ class AutoMLXOperatorModel(ForecastOperatorBaseModel):
         ),
     )
     def explain_model(self):
-        """
-        Generates explanations for the model using the AutoMLx library.
-
-        Parameters
-        ----------
-        None
-
-        Returns
-        -------
-        None
-
-        Notes
-        -----
-        This function works by generating local explanations for each series in the dataset.
-        It uses the ``MLExplainer`` class from the AutoMLx library to generate feature attributions
-        for each series. The feature attributions are then stored in the ``self.local_explanation`` dictionary.
-
-        If the accuracy mode is set to AutoMLX, it uses the AutoMLx library to generate explanations.
-        Otherwise, it falls back to the default explanation generation method.
-        """
+        self.global_explanation = {}
+        self.local_explanation = {}
+        self.formatted_global_explanation = None
+        self.formatted_local_explanation = None
+        native_global = self.spec.generate_global_explanations and self.spec.global_explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX
+        native_local = self.spec.generate_local_explanations and self.spec.local_explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX
+        shap_global = self.spec.generate_global_explanations and not native_global
+        shap_local = self.spec.generate_local_explanations and not native_local
+        if shap_global or shap_local:
+            self._explain_with_shap(shap_global, shap_local)
+        if not (native_global or native_local):
+            return
         import automlx
-
-        # Loop through each series in the dataset
-        for s_id, data_i in self.datasets.get_data_by_series(
-            include_horizon=False
-        ).items():
+        for s_id, data_i in self.datasets.get_data_by_series(include_horizon=False).items():
+            if s_id not in self.models:
+                continue
             try:
-                if self.spec.explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX:
-                    # Use the MLExplainer class from AutoMLx to generate explanations
-                    explainer = automlx.MLExplainer(
-                        self.models[s_id]["model"],
-                        self.datasets.additional_data.get_data_for_series(
-                            series_id=s_id
-                        )
-                        .drop(self.spec.datetime_column.name, axis=1)
-                        .head(-self.spec.horizon)
-                        if self.spec.additional_data
-                        else None,
-                        pd.DataFrame(data_i[self.spec.target_column]),
-                        task="forecasting",
-                        **self.explainability_kwargs,
+                # Use the MLExplainer class from AutoMLx to generate explanations
+                explainer = automlx.MLExplainer(
+                    self.models[s_id]["model"],
+                    self.datasets.additional_data.get_data_for_series(
+                        series_id=s_id
                     )
-
-                    # Generate explanations for the forecast
-                    explanations = explainer.explain_prediction(
-                        X=self.datasets.additional_data.get_data_for_series(
-                            series_id=s_id
-                        )
-                        .drop(self.spec.datetime_column.name, axis=1)
-                        .tail(self.spec.horizon)
-                        if self.spec.additional_data
-                        else None,
-                        forecast_timepoints=list(range(self.spec.horizon + 1)),
-                    )
-
-                    # Convert the explanations to a DataFrame
-                    explanations_df = pd.concat(
-                        [exp.to_dataframe() for exp in explanations]
-                    )
-                    explanations_df["row"] = explanations_df.groupby(
-                        "Feature"
-                    ).cumcount()
-                    explanations_df = explanations_df.pivot(
-                        index="row", columns="Feature", values="Attribution"
-                    )
-                    explanations_df = explanations_df.reset_index(drop=True)
-                    explanations_df[ForecastOutputColumns.DATE] = (
-                        self.datasets.get_horizon_at_series(
-                            s_id=s_id
-                        )[self.spec.datetime_column.name].reset_index(drop=True)
-                    )
-                    # Store the explanations in the local_explanation dictionary
-                    self.local_explanation[s_id] = explanations_df
-
-                    self.global_explanation[s_id] = dict(
-                        zip(
-                            self.local_explanation[s_id]
-                            .drop(ForecastOutputColumns.DATE, axis=1)
-                            .columns,
-                            np.nanmean(
-                                np.abs(
-                                    self.local_explanation[s_id].drop(
-                                        ForecastOutputColumns.DATE, axis=1
-                                    )
-                                ),
-                                axis=0,
-                            ),
-                        )
-                    )
-                else:
-                    # Fall back to the default explanation generation method
-                    super().explain_model()
-            except Exception as e:
-                if s_id in self.errors_dict:
-                    self.errors_dict[s_id]["explainer_error"] = str(e)
-                    self.errors_dict[s_id]["explainer_error_trace"] = (
-                        traceback.format_exc()
-                    )
-                else:
-                    self.errors_dict[s_id] = {
-                        "model_name": self.spec.model,
-                        "explainer_error": str(e),
-                        "explainer_error_trace": traceback.format_exc(),
-                    }
-                logger.warning(
-                    f"Failed to generate explanations for series {s_id} with error: {e}."
+                    .drop(self.spec.datetime_column.name, axis=1)
+                    .head(-self.spec.horizon)
+                    if self.spec.additional_data
+                    else None,
+                    pd.DataFrame(data_i[self.spec.target_column]),
+                    task="forecasting",
+                    **self.explainability_kwargs,
                 )
-                logger.debug(f"Full Traceback: {traceback.format_exc()}")
+
+                # Generate explanations for the forecast
+                explanations = explainer.explain_prediction(
+                    X=self.datasets.additional_data.get_data_for_series(
+                        series_id=s_id
+                    )
+                    .drop(self.spec.datetime_column.name, axis=1)
+                    .tail(self.spec.horizon)
+                    if self.spec.additional_data
+                    else None,
+                    forecast_timepoints=list(range(self.spec.horizon + 1)),
+                )
+
+                # Convert the explanations to a DataFrame
+                explanations_df = pd.concat(
+                    [exp.to_dataframe() for exp in explanations]
+                )
+                explanations_df["row"] = explanations_df.groupby(
+                    "Feature"
+                ).cumcount()
+                explanations_df = explanations_df.pivot(
+                    index="row", columns="Feature", values="Attribution"
+                )
+                explanations_df = explanations_df.reset_index(drop=True)
+                explanations_df[ForecastOutputColumns.DATE] = (
+                    self.datasets.get_horizon_at_series(
+                        s_id=s_id
+                    )[self.spec.datetime_column.name].reset_index(drop=True)
+                )
+                if native_local:
+                    self.local_explanation[s_id] = explanations_df
+                if native_global:
+                    contributions = explanations_df.drop(ForecastOutputColumns.DATE, axis=1)
+                    self.global_explanation[s_id] = dict(zip(
+                        contributions.columns, np.nanmean(np.abs(contributions), axis=0),
+                    ))
+            except Exception as exc:
+                error = self.errors_dict.setdefault(s_id, {"model_name": self.spec.model})
+                error["explainer_error"] = str(exc)
+                error["explainer_error_trace"] = traceback.format_exc()
+                logger.warning("Failed native AutoMLX explanations for %s: %s", s_id, exc)
 
     def get_all_metrics(self, model):
         trials = model.completed_trials_summary_
