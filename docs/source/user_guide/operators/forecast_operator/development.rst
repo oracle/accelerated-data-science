@@ -159,6 +159,11 @@ Ingesting and Interpreting Outputs
 
 The forecasting operator generates several output files: ``forecast.csv``, ``metrics.csv``, ``local_explanations.csv``, ``global_explanations.csv``, and ``report.html``.
 
+Prophet local explanations use permutation SHAP with the shared
+``explanations_accuracy_mode``; its global explanations retain native component
+attributions. A date feature named ``Date`` is exported as ``date_importance``
+so its contribution is retained separately from the actual forecast timestamp.
+
 For SHAP explanations, ``local_explanations.csv`` includes ``base_value``, the
 explainer baseline for each row. Adding it to the feature contributions
 reconstructs the explained model output, subject to SHAP approximation and CSV

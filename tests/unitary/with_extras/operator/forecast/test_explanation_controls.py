@@ -221,7 +221,7 @@ spec:
             self.assertEqual(global_section is not None, global_)
 
     def test_native_component_models_honor_output_flags(self):
-        for cls in (ProphetOperatorModel, NeuralProphetOperatorModel):
+        for cls in (NeuralProphetOperatorModel,):
             for local, global_ in [(True, False), (False, True)]:
                 with self.subTest(cls=cls.__name__, local=local):
                     dummy = make_model(generate_local_explanations=local, generate_global_explanations=global_)

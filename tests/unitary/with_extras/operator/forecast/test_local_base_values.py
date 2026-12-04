@@ -36,6 +36,23 @@ class TestLocalBaseValues(unittest.TestCase):
         np.testing.assert_array_equal(result["driver"], [2.0, 4.0])
         np.testing.assert_array_equal(result[ForecastOutputColumns.DATE], dates)
 
+    def test_default_date_column_preserves_time_attribution(self):
+        dates = pd.date_range("2026-01-01", periods=2)
+        data = pd.DataFrame({"Date": dates, "driver": [3.0, 4.0]})
+        model = SimpleNamespace(
+            datasets=SimpleNamespace(get_horizon_at_series=lambda s_id: data.copy()),
+            spec=SimpleNamespace(datetime_column=SimpleNamespace(name="Date")),
+            original_target_column="target", local_explanation={},
+        )
+        explainer = Mock(return_value=SimpleNamespace(
+            values=np.array([[1.0, 2.0], [3.0, 4.0]]), base_values=np.array([10.0, 20.0]),
+        ))
+        ForecastOperatorBaseModel.local_explainer(model, explainer, "A", "Date")
+        result = model.local_explanation["A"]
+        np.testing.assert_array_equal(result[ForecastOutputColumns.DATE_IMPORTANCE], [1.0, 3.0])
+        np.testing.assert_array_equal(result[ForecastOutputColumns.DATE], dates)
+        np.testing.assert_allclose(result[[ForecastOutputColumns.DATE_IMPORTANCE, "driver", "base_value"]].sum(axis=1), [13., 27.])
+
     def test_real_permutation_baseline_and_contributions(self):
         import shap
 
