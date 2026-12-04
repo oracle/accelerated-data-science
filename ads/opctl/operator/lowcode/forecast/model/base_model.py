@@ -782,6 +782,12 @@ class ForecastOperatorBaseModel(ABC):
             local_shap.values, columns=data.columns
         )
 
+        # Keep the date contribution when the timestamp output uses the same column name.
+        if datetime_col_name == ForecastOutputColumns.DATE:
+            local_kernel_explnr_df.rename(
+                columns={datetime_col_name: ForecastOutputColumns.DATE_IMPORTANCE}, inplace=True,
+            )
+
         local_kernel_explnr_df["base_value"] = np.asarray(local_shap.base_values).squeeze()
 
         # Add date column to local explanation DataFrame

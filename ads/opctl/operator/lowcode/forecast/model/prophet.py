@@ -4,6 +4,7 @@
 # Licensed under the Universal Permissive License v 1.0 as shown at https://oss.oracle.com/licenses/upl/
 
 import logging
+from copy import copy
 import traceback
 
 import matplotlib as mpl
@@ -14,7 +15,7 @@ import pandas as pd
 from joblib import Parallel, delayed
 
 from ads.opctl import logger
-from ads.opctl.operator.lowcode.common.utils import set_log_level
+from ads.opctl.operator.lowcode.common.utils import set_log_level, seconds_to_datetime
 from ads.opctl.operator.lowcode.forecast.operator_config import ForecastOperatorConfig
 from ads.opctl.operator.lowcode.forecast.utils import (
     _select_plot_list,
@@ -316,18 +317,19 @@ class ProphetOperatorModel(ForecastOperatorBaseModel):
         return model_kwargs_i
 
     def explain_model(self):
+        """Use permutation SHAP locally and native Prophet components globally."""
         self.local_explanation = {}
         self.global_explanation = {}
         self.formatted_global_explanation = None
         self.formatted_local_explanation = None
+        self._validate_automlx_explanation_mode()
+        if self.spec.generate_local_explanations:
+            self._explain_with_shap(False, True)
+            for series_id, frame in self.local_explanation.items():
+                frame["Series"] = series_id
         global_expl = []
-        for s_id, expl_df in self.explanations_info.items():
-            if self.spec.generate_local_explanations:
-                local = self.get_horizon(expl_df).copy()
-                local["Series"] = s_id
-                local.index.rename(self.dt_column_name, inplace=True)
-                self.local_explanation[s_id] = local
-            if self.spec.generate_global_explanations:
+        if self.spec.generate_global_explanations:
+            for s_id, expl_df in self.explanations_info.items():
                 g_expl = self.drop_horizon(expl_df).mean()
                 g_expl.name = s_id
                 global_expl.append(np.abs(g_expl))
@@ -336,6 +338,31 @@ class ProphetOperatorModel(ForecastOperatorBaseModel):
             self.formatted_global_explanation = self.global_explanation / self.global_explanation.sum(axis=0) * 100
         if self.local_explanation:
             self.formatted_local_explanation = pd.concat(self.local_explanation.values())
+
+    def get_explain_predict_fn(self, series_id, fcst_col_name="yhat"):
+        """Return the Prophet predictor used by SHAP, including logistic cap/floor settings."""
+        # SHAP needs point predictions, not interval simulations over masked dates.
+        model = copy(self.models[series_id]["model"])
+        model.uncertainty_samples = 0
+        dt_column = self.datasets._datetime_column_name
+
+        def predict(data):
+            frame = data.copy()
+            frame[dt_column] = seconds_to_datetime(frame[dt_column], dt_format=self.spec.datetime_column.format)
+            frame = self.preprocess(frame, series_id).drop(columns="y", errors="ignore")
+            if model.growth == "logistic":
+                for column, setting in (("cap", "max"), ("floor", "min")):
+                    value = self.spec.model_kwargs.get(setting)
+                    if column not in frame and value is not None:
+                        frame[column] = float(value)
+            # Prophet sorts by ds; restore SHAP's original row order after prediction.
+            order = np.argsort(pd.to_datetime(frame["ds"]).to_numpy(), kind="stable")
+            values = model.predict(frame.iloc[order].reset_index(drop=True))[fcst_col_name].to_numpy()
+            predictions = np.empty_like(values)
+            predictions[order] = values
+            return predictions
+
+        return predict
 
     def _generate_report(self):
         import report_creator as rc
