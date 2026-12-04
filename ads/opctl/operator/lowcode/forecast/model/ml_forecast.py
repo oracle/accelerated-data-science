@@ -106,28 +106,32 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
 
     def explain_model(self):
         self.local_explanation = {}
+        self.global_explanation = {}
+        self.formatted_global_explanation = None
+        self.formatted_local_explanation = None
         global_expl = []
-
-        import numpy as np
-        for shap_vals in self.shap_data:
-            s_id = shap_vals["series_id"]
-            shap_df = shap_vals["shap_values"]
-            # Local Expl
-            self.local_explanation[s_id] = self.get_horizon(shap_df)
-            self.local_explanation[s_id]["Series"] = s_id
-            self.local_explanation[s_id].index.rename(self.dt_column_name, inplace=True)
-
-            # Global expl
-            g_expl = shap_df if len(shap_df) <= self.spec.horizon else self.drop_horizon(shap_df)
-            g_expl = g_expl.drop(columns=[ForecastOutputColumns.SERIES])
-            g_expl = g_expl.mean()
-            g_expl.name = s_id
-            global_expl.append(np.abs(g_expl))
-        self.global_explanation = pd.concat(global_expl, axis=1)
-        self.formatted_global_explanation = (
-                self.global_explanation / self.global_explanation.sum(axis=0) * 100
-        )
-        self.formatted_local_explanation = pd.concat(self.local_explanation.values())
+        for record in self.shap_data:
+            series_id = record["series_id"]
+            if self.spec.generate_local_explanations:
+                local = self.get_horizon(record["shap_values"]).copy()
+                local["Series"] = series_id
+                local.index.rename(self.dt_column_name, inplace=True)
+                self.local_explanation[series_id] = local
+            if self.spec.generate_global_explanations:
+                values = record["shap_values"]
+                if len(values) > self.spec.horizon:
+                    values = self.drop_horizon(values)
+                values = values.drop(
+                    columns=[ForecastOutputColumns.SERIES, "base_value"], errors="ignore"
+                )
+                importance = np.abs(values.mean())
+                importance.name = series_id
+                global_expl.append(importance)
+        if global_expl:
+            self.global_explanation = pd.concat(global_expl, axis=1)
+            self.formatted_global_explanation = self.global_explanation / self.global_explanation.sum(axis=0) * 100
+        if self.local_explanation:
+            self.formatted_local_explanation = pd.concat(self.local_explanation.values())
 
     def _generate_report(self):
         """
@@ -156,10 +160,10 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
                 global_explanation_section, local_explanation_section = self.generate_explanation_report_from_data()
 
                 # Append the global explanation text and section to the "all_sections" list
-                all_sections = all_sections + [
-                    global_explanation_section,
-                    local_explanation_section,
-                ]
+                all_sections.extend(
+                    section for section in (global_explanation_section, local_explanation_section)
+                    if section is not None
+                )
             except Exception as e:
                 # Do not fail the whole run due to explanations failure
                 logger.error(f"Failed to generate Explanations with error: {e}.")
@@ -211,10 +215,11 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
                     max(int(len(series_df) * ratio), 5)
                 ).reset_index(drop=True)
 
-                shap_values = self._compute_shap_values(
+                shap_values, base_values = self._compute_shap_values(
                     series_df=series_df,
                     forecast_models=forecast_models,
                     shap_cols=shap_cols,
+                    return_base_values=True,
                 )
 
                 shap_df = pd.DataFrame(shap_values, columns=shap_cols)
@@ -224,6 +229,7 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
                     series_df=series_df,
                 )
 
+                aggregated_shap_df["base_value"] = base_values
                 self.shap_data.append({
                     "series_id": s_id,
                     "shap_values": aggregated_shap_df,
@@ -241,39 +247,37 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
             series_df: pd.DataFrame,
             forecast_models,
             shap_cols,
+            return_base_values=False,
     ):
+        """Compute contributions and optionally the matching baseline for each row."""
         shap_chunks = []
+        base_chunks = []
 
-        # Multi-model (one per horizon)
+        def append_explanation(explainer, data):
+            shap_chunks.append(explainer.shap_values(data))
+            if return_base_values:
+                baseline = np.asarray(explainer.expected_value).item()
+                base_chunks.append(np.full(len(data), baseline))
+
         if isinstance(forecast_models, list):
             base_explainer = shap.TreeExplainer(forecast_models[0])
-
-            training_df = series_df[:len(series_df) - len(forecast_models)]
-            horizon_df = series_df.tail(len(forecast_models))
-
-            # training SHAP
+            horizon_rows = min(len(series_df), len(forecast_models))
+            split = len(series_df) - horizon_rows
+            training_df = series_df.iloc[:split]
+            horizon_df = series_df.iloc[split:]
             if len(training_df) > 0:
-                shap_chunks.append(
-                    base_explainer.shap_values(training_df[shap_cols])
+                append_explanation(base_explainer, training_df[shap_cols])
+            for ind, model in enumerate(forecast_models[:len(horizon_df)]):
+                append_explanation(
+                    shap.TreeExplainer(model), horizon_df[shap_cols].iloc[[ind]]
                 )
-
-            # horizon SHAP
-            for ind, md in enumerate(forecast_models):
-                h_explainer = shap.TreeExplainer(md)
-                shap_chunks.append(
-                    h_explainer.shap_values(
-                        horizon_df[shap_cols].iloc[[ind]]
-                    )
-                )
-
-        # Single-model
         else:
-            explainer = shap.TreeExplainer(forecast_models)
-            shap_chunks.append(
-                explainer.shap_values(series_df[shap_cols])
-            )
+            append_explanation(shap.TreeExplainer(forecast_models), series_df[shap_cols])
 
-        return np.concatenate(shap_chunks, axis=0)
+        values = np.concatenate(shap_chunks, axis=0)
+        if return_base_values:
+            return values, np.concatenate(base_chunks)
+        return values
 
     def _map_feature_to_base(self, feature_name):
         if feature_name.startswith(("lag", "rolling", "expanding")):

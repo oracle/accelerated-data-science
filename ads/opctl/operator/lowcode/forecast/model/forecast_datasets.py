@@ -171,6 +171,8 @@ class ForecastDatasets:
                 "Unable to generate explanations as there is no additional data passed in. Either set generate_explanations to False, or pass in additional data."
             )
             spec.generate_explanations = False
+            spec.generate_local_explanations = False
+            spec.generate_global_explanations = False
 
     def get_all_data_long(self, include_horizon=True):
         how = "outer" if include_horizon else "left"

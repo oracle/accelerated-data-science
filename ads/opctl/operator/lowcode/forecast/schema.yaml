@@ -334,7 +334,19 @@ spec:
       required: false
       default: false
       meta:
-        description: "Explainability, both local and global, can be disabled using this flag. Defaults to false."
+        description: "Legacy default for both explanation flags. Explicit local/global flags take precedence. Defaults to false."
+
+    generate_local_explanations:
+      type: boolean
+      required: false
+      meta:
+        description: "Generate local explanations. If omitted, inherits generate_explanations."
+
+    generate_global_explanations:
+      type: boolean
+      required: false
+      meta:
+        description: "Generate global explanations. If omitted, inherits generate_explanations."
 
     explanations_accuracy_mode:
       type: string
