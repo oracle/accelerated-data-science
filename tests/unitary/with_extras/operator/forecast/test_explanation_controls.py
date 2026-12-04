@@ -1,4 +1,4 @@
-"""Independent explanation controls, mode routing, reports and result artifacts."""
+"""Independent explanation flags using the existing shared accuracy mode."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,8 +97,8 @@ class ExplanationControlsTest(unittest.TestCase):
         spec = ForecastOperatorSpec(generate_explanations=True, generate_local_explanations=False, generate_global_explanations=False)
         self.assertFalse(spec.generate_explanations)
 
-    def test_yaml_schema_and_round_trip_preserve_modes(self):
-        data = yaml.safe_load('''
+    def test_yaml_schema_and_round_trip_preserve_shared_mode(self):
+        data = yaml.safe_load("""
 kind: operator
 type: forecast
 version: v1
@@ -109,41 +109,44 @@ spec:
     name: Date
   horizon: 3
   generate_local_explanations: true
-  local_explanations_accuracy_mode: BALANCED
   generate_global_explanations: false
-  global_explanations_accuracy_mode: HIGH_ACCURACY
-''')
+  explanations_accuracy_mode: BALANCED
+""")
         schema = ForecastOperatorConfig._load_schema()
-        # Check new controls against their actual schema without unrelated required inputs.
-        fields = {k: schema['spec']['schema'][k] for k in data['spec']}
+        fields = {key: schema['spec']['schema'][key] for key in data['spec']}
         self.assertTrue(Validator(fields).validate(data['spec']))
+        self.assertEqual(
+            {key for key in schema['spec']['schema'] if key.endswith('accuracy_mode')},
+            {'explanations_accuracy_mode'},
+        )
         config = ForecastOperatorConfig.from_dict(data)
-        spec = config.spec
-        self.assertTrue(spec.generate_local_explanations)
-        self.assertFalse(spec.generate_global_explanations)
-        self.assertEqual(spec.local_explanations_accuracy_mode, 'BALANCED')
-        self.assertEqual(spec.global_explanations_accuracy_mode, 'HIGH_ACCURACY')
+        self.assertTrue(config.spec.generate_local_explanations)
+        self.assertFalse(config.spec.generate_global_explanations)
+        self.assertEqual(config.spec.explanations_accuracy_mode, 'BALANCED')
         serialized = config.to_dict()['spec']
         for key in ('generate_explanations', 'generate_local_explanations',
-                    'generate_global_explanations', 'local_explanations_accuracy_mode',
-                    'global_explanations_accuracy_mode'):
+                    'generate_global_explanations', 'explanations_accuracy_mode'):
             data['spec'][key] = serialized[key]
         copy = ForecastOperatorConfig.from_dict(data)
-        self.assertEqual(copy.spec.local_explanations_accuracy_mode, 'BALANCED')
-        self.assertNotIn('_local_explanations_mode_explicit', config.to_dict()['spec'])
+        self.assertEqual(copy.spec.explanations_accuracy_mode, 'BALANCED')
+        self.assertEqual(
+            {key for key in serialized if key.endswith('accuracy_mode')},
+            {'explanations_accuracy_mode'},
+        )
 
-    def test_legacy_mode_inheritance_and_invalid_mode(self):
-        spec = ForecastOperatorSpec(explanations_accuracy_mode='BALANCED')
-        self.assertEqual(spec.local_explanations_accuracy_mode, 'BALANCED')
-        self.assertEqual(spec.global_explanations_accuracy_mode, 'BALANCED')
-        with self.assertRaises(ValueError):
-            ForecastOperatorSpec(local_explanations_accuracy_mode='UNKNOWN')
+    def test_shared_mode_defaults_and_schema_validation(self):
+        self.assertEqual(ForecastOperatorSpec().explanations_accuracy_mode, 'FAST_APPROXIMATE')
+        self.assertEqual(ForecastOperatorSpec(explanations_accuracy_mode='BALANCED').explanations_accuracy_mode, 'BALANCED')
+        schema = ForecastOperatorConfig._load_schema()['spec']['schema']
+        validator = Validator({'explanations_accuracy_mode': schema['explanations_accuracy_mode']})
+        self.assertTrue(validator.validate({'explanations_accuracy_mode': 'BALANCED'}))
+        self.assertFalse(validator.validate({'explanations_accuracy_mode': 'UNKNOWN'}))
 
     def test_local_only_for_each_sampling_mode_skips_global_calls(self):
         for mode, rows in [('FAST_APPROXIMATE', 5), ('BALANCED', 6), ('HIGH_ACCURACY', 12)]:
             with self.subTest(mode=mode):
                 FakePermutationExplainer.instances = []
-                model = make_model(generate_local_explanations=True, local_explanations_accuracy_mode=mode)
+                model = make_model(generate_local_explanations=True, explanations_accuracy_mode=mode)
                 model.explain_model()
                 self.assertFalse(model.global_explanation)
                 self.assertEqual(len(model.local_explanation['Series 1']), 3)
@@ -152,49 +155,62 @@ spec:
                 self.assertEqual(explainer.calls, [3])
 
     def test_global_only_does_not_evaluate_horizon(self):
-        model = make_model(generate_global_explanations=True, global_explanations_accuracy_mode='HIGH_ACCURACY')
+        model = make_model(generate_global_explanations=True, explanations_accuracy_mode='HIGH_ACCURACY')
         model.explain_model()
         self.assertFalse(model.local_explanation)
         self.assertTrue(model.global_explanation)
         self.assertEqual(FakePermutationExplainer.instances[0].calls, [12])
         model.datasets.get_horizon_at_series.assert_not_called()
 
-    def test_matching_modes_share_explainer_and_mixed_modes_do_not(self):
-        model = make_model(generate_explanations=True, explanations_accuracy_mode='BALANCED')
-        model.explain_model()
-        self.assertEqual(len(FakePermutationExplainer.instances), 1)
-        self.assertEqual(FakePermutationExplainer.instances[0].calls, [6, 3])
-        FakePermutationExplainer.instances = []
-        model = make_model(generate_local_explanations=True, generate_global_explanations=True,
-                           local_explanations_accuracy_mode='BALANCED', global_explanations_accuracy_mode='HIGH_ACCURACY')
-        model.explain_model()
-        self.assertEqual([(x.background_rows, x.calls) for x in FakePermutationExplainer.instances], [(12, [12]), (6, [3])])
+    def test_both_outputs_share_one_explainer_for_each_mode(self):
+        for mode, rows in [('FAST_APPROXIMATE', 5), ('BALANCED', 6), ('HIGH_ACCURACY', 12)]:
+            with self.subTest(mode=mode):
+                FakePermutationExplainer.instances = []
+                model = make_model(generate_explanations=True, explanations_accuracy_mode=mode)
+                model.explain_model()
+                self.assertEqual(len(FakePermutationExplainer.instances), 1)
+                explainer = FakePermutationExplainer.instances[0]
+                self.assertEqual(explainer.background_rows, rows)
+                self.assertEqual(explainer.calls, [rows, 3])
 
     def test_disabled_explanations_do_no_work(self):
         model = make_model()
         model.explain_model()
         self.assertEqual(FakePermutationExplainer.instances, [])
 
-    def test_automlx_mode_validation_checks_only_enabled_sides(self):
-        model = make_model(generate_local_explanations=True, global_explanations_accuracy_mode='AUTOMLX')
+    def test_shared_automlx_mode_is_validated_only_when_explanations_enabled(self):
+        model = make_model(explanations_accuracy_mode='AUTOMLX')
         model.explain_model()
-        model.spec.local_explanations_accuracy_mode = 'AUTOMLX'
-        with self.assertRaisesRegex(ValueError, 'local'):
+        self.assertEqual(FakePermutationExplainer.instances, [])
+        model.spec.generate_local_explanations = True
+        model.spec.generate_explanations = True
+        with self.assertRaisesRegex(ValueError, 'only supported for AutoMLX'):
             model.explain_model()
 
-    def test_csv_and_result_flags_without_html(self):
+    def test_csv_and_result_flags_for_precomputed_explanations(self):
         for local, global_ in [(True, False), (False, True), (True, True), (False, False)]:
             for files in (False, True):
                 with self.subTest(local=local, global_=global_, files=files), tempfile.TemporaryDirectory() as folder:
                     model = make_model(generate_local_explanations=local, generate_global_explanations=global_, generate_explanation_files=files)
                     model.spec.output_directory = OutputDirectory(url=folder)
+                    model.explain_model()
+                    model.generate_explanation_report_from_data()
                     forecast = pd.DataFrame({'Series': ['Series 1'], 'forecast_value': [10.]})
-                    result = model.generate_report(result_df=forecast, elapsed_time=1.)
+                    result = model._save_report((), forecast, None, None, None)
                     self.assertEqual(result.get_local_explanations() is not None, local)
                     self.assertEqual(result.get_global_explanations() is not None, global_)
                     self.assertEqual((Path(folder)/model.spec.local_explanation_filename).exists(), local and files)
                     self.assertEqual((Path(folder)/model.spec.global_explanation_filename).exists(), global_ and files)
-                    self.assertFalse((Path(folder)/'report.html').exists())
+
+    def test_generate_report_false_retains_existing_explanation_gating(self):
+        model = make_model(generate_explanations=True)
+        with tempfile.TemporaryDirectory() as folder, patch.object(model, '_generate_report') as generate:
+            model.spec.output_directory = OutputDirectory(url=folder)
+            result = model.generate_report(result_df=pd.DataFrame({'Series': ['Series 1'], 'forecast_value': [10.]}), elapsed_time=1.)
+            generate.assert_not_called()
+            self.assertIsNone(result.get_local_explanations())
+            self.assertIsNone(result.get_global_explanations())
+            self.assertEqual(FakePermutationExplainer.instances, [])
 
     def test_report_sections_follow_flags(self):
         for local, global_ in [(True, False), (False, True), (True, True), (False, False)]:
@@ -217,41 +233,73 @@ spec:
                     self.assertEqual(bool(model.local_explanation), local)
                     self.assertEqual(model.formatted_global_explanation is not None, global_)
 
-    def test_automlx_mixed_mode_routes_shap_once(self):
-        dummy = make_model(generate_explanations=True, local_explanations_accuracy_mode='BALANCED', global_explanations_accuracy_mode='AUTOMLX')
-        model = AutoMLXOperatorModel.__new__(AutoMLXOperatorModel)
-        model.__dict__.update(dummy.__dict__)
-        model.spec.model = 'automlx'
-        model.spec.additional_data = None
-        model.explainability_kwargs = {}
-        model._explain_with_shap = Mock()
-        explanation = Mock()
-        explanation.to_dataframe.return_value = pd.DataFrame({'Feature': ['Driver']*3, 'Attribution': [1., 2., 3.]})
-        library = SimpleNamespace(MLExplainer=Mock())
-        library.MLExplainer.return_value.explain_prediction.return_value = [explanation]
-        with patch.dict('sys.modules', automlx=library):
-            model.explain_model()
-        model._explain_with_shap.assert_called_once_with(False, True)
-        self.assertTrue(model.global_explanation)
-        self.assertFalse(model.local_explanation)
+    def test_automlx_uses_shared_method_for_each_flag_combination(self):
+        for mode in ('BALANCED', 'AUTOMLX'):
+            for local, global_ in [(True, False), (False, True), (True, True), (False, False)]:
+                with self.subTest(mode=mode, local=local, global_=global_):
+                    dummy = make_model(generate_local_explanations=local, generate_global_explanations=global_, explanations_accuracy_mode=mode)
+                    model = AutoMLXOperatorModel.__new__(AutoMLXOperatorModel)
+                    model.__dict__.update(dummy.__dict__)
+                    model.spec.model = 'automlx'
+                    model.spec.additional_data = None
+                    model.explainability_kwargs = {}
+                    model._explain_with_shap = Mock()
+                    explanation = Mock()
+                    explanation.to_dataframe.return_value = pd.DataFrame({'Feature': ['Driver']*3, 'Attribution': [1., 2., 3.]})
+                    library = SimpleNamespace(MLExplainer=Mock())
+                    library.MLExplainer.return_value.explain_prediction.return_value = [explanation]
+                    with patch.dict('sys.modules', automlx=library):
+                        model.explain_model()
+                    if not (local or global_):
+                        model._explain_with_shap.assert_not_called()
+                        library.MLExplainer.assert_not_called()
+                    elif mode == 'BALANCED':
+                        model._explain_with_shap.assert_called_once_with(global_, local)
+                        library.MLExplainer.assert_not_called()
+                    else:
+                        model._explain_with_shap.assert_not_called()
+                        self.assertEqual(bool(model.local_explanation), local)
+                        self.assertEqual(bool(model.global_explanation), global_)
 
-    def test_tree_global_only_uses_training_model_without_horizon_calls(self):
-        frame = pd.DataFrame({'driver': [1., 2., 3.]})
-        calls = []
-        def factory(model):
-            return SimpleNamespace(shap_values=lambda data: calls.append((model, len(data))) or np.ones((len(data), 1)))
-        with patch('shap.TreeExplainer', side_effect=factory):
-            values = MLForecastBaseModel._compute_shap_values(None, frame, ['first', 'second'], ['driver'], horizon_rows=0)
-        self.assertEqual(calls, [('first', 3)])
-        self.assertEqual(values.shape, (3, 1))
+    def test_tree_sampling_retains_existing_shared_mode_behavior(self):
+        from ads.opctl.operator.lowcode.forecast.const import ForecastOutputColumns
+        for mode, rows in [('FAST_APPROXIMATE', 5), ('BALANCED', 6), ('HIGH_ACCURACY', 12)]:
+            with self.subTest(mode=mode):
+                data = pd.DataFrame({
+                    ForecastOutputColumns.SERIES: ['A']*12,
+                    'Date': pd.date_range('2020-01-01', periods=12, freq='MS'),
+                    'Sales': np.arange(12, dtype=float), 'Driver': np.arange(12, dtype=float),
+                })
+                def explain(series_df, forecast_models, shap_cols, return_base_values):
+                    self.assertEqual(len(series_df), rows)
+                    self.assertTrue(return_base_values)
+                    return np.ones((rows, len(shap_cols))), np.full(rows, 10.)
+                model = SimpleNamespace(
+                    full_dataset_with_prediction=data,
+                    spec=SimpleNamespace(model_kwargs={}, explanations_accuracy_mode=mode),
+                    fcst=SimpleNamespace(
+                        preprocess=Mock(return_value=(data[['Driver']].copy(), data['Sales'])),
+                        models_={'forecast': 'tree'},
+                    ),
+                    date_col='Date', dt_column_name='Date', original_target_column='Sales',
+                    datasets=SimpleNamespace(list_series_ids=lambda: ['A']),
+                    _compute_shap_values=Mock(side_effect=explain),
+                    _aggregate_shap=lambda shap_df, series_df: shap_df,
+                    errors_dict={},
+                )
+                with patch.object(pd.DataFrame, 'to_csv') as debug_csv:
+                    MLForecastBaseModel._generate_shap_tree_explanations(model)
+                self.assertFalse(model.errors_dict)
+                debug_csv.assert_called_once_with('shap_df', index=False)
+                self.assertIn('base_value', model.shap_data[0]['shap_values'])
 
-    def test_factory_preserves_explicit_modes_when_selecting_automlx(self):
-        model = make_model(generate_explanations=True, local_explanations_accuracy_mode='BALANCED')
-        model.spec.model = 'auto-select'
-        with patch.object(ForecastOperatorModelFactory, 'auto_select_model', return_value='automlx'), patch.dict(ForecastOperatorModelFactory._MAP, {'automlx': Mock()}):
-            ForecastOperatorModelFactory.get_model(model.config, model.datasets)
-        self.assertEqual(model.spec.local_explanations_accuracy_mode, 'BALANCED')
-        self.assertEqual(model.spec.global_explanations_accuracy_mode, 'AUTOMLX')
+    def test_factory_retains_existing_shared_mode_selection(self):
+        for mode, expected in [('FAST_APPROXIMATE', 'AUTOMLX'), ('BALANCED', 'BALANCED')]:
+            model = make_model(generate_explanations=True, explanations_accuracy_mode=mode)
+            model.spec.model = 'auto-select'
+            with patch.object(ForecastOperatorModelFactory, 'auto_select_model', return_value='automlx'), patch.dict(ForecastOperatorModelFactory._MAP, {'automlx': Mock()}):
+                ForecastOperatorModelFactory.get_model(model.config, model.datasets)
+            self.assertEqual(model.spec.explanations_accuracy_mode, expected)
 
     def test_backtests_disable_both_outputs(self):
         model = make_model(generate_explanations=True)
@@ -287,8 +335,7 @@ class ExplanationIntegrationTest(unittest.TestCase):
                         'generate_model_pickle': False,
                         'generate_local_explanations': local,
                         'generate_global_explanations': global_,
-                        'local_explanations_accuracy_mode': 'FAST_APPROXIMATE',
-                        'global_explanations_accuracy_mode': 'BALANCED',
+                        'explanations_accuracy_mode': 'BALANCED',
                         'model_kwargs': {'seasonal': False, 'd': 0, 'start_p': 1,
                                          'max_p': 1, 'start_q': 0, 'max_q': 0,
                                          'suppress_warnings': True},
@@ -301,7 +348,10 @@ class ExplanationIntegrationTest(unittest.TestCase):
                 additional.to_csv(Path(folder)/'additional.csv', index=False)
                 datasets = ForecastDatasets(config)
                 model = ArimaOperatorModel(config, datasets)
-                result = model.generate_report()
+                forecast, _ = model.build_model()
+                model.explain_model()
+                model.generate_explanation_report_from_data(normalize_local=True)
+                result = model._save_report((), forecast, None, None, None)
                 self.assertFalse(model.errors_dict, model.errors_dict)
                 self.assertEqual(result.get_local_explanations() is not None, local)
                 self.assertEqual(result.get_global_explanations() is not None, global_)

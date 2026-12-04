@@ -62,8 +62,6 @@ logging.getLogger("report_creator").setLevel(logging.WARNING)
 class ForecastOperatorBaseModel(ABC):
     """The base class for the forecast operator models."""
 
-    supports_automlx_explanations = False
-
     def __init__(self, config: ForecastOperatorConfig, datasets: ForecastDatasets):
         """Instantiates the ForecastOperatorBaseModel instance.
 
@@ -162,12 +160,8 @@ class ForecastOperatorBaseModel(ABC):
                         logger.debug(f"Full Traceback: {traceback.format_exc()}")
             report_sections = []
 
-            if self.spec.generate_explanations:
-                self._validate_automlx_explanation_mode()
-            if self.spec.generate_report or self.spec.generate_explanations:
-                model_description, other_sections = self._generate_report()
-
             if self.spec.generate_report:
+                model_description, other_sections = self._generate_report()
                 header_section = rc.Block(
                     rc.Heading(self.spec.report_title, level=1),
                     rc.Text(
@@ -705,19 +699,15 @@ class ForecastOperatorBaseModel(ABC):
         )
 
     def _validate_automlx_explanation_mode(self):
-        for kind in ("local", "global"):
-            if (
-                getattr(self.spec, f"generate_{kind}_explanations")
-                and getattr(self.spec, f"{kind}_explanations_accuracy_mode") == SpeedAccuracyMode.AUTOMLX
-                and not self.supports_automlx_explanations
-            ):
-                raise ValueError(
-                    f"AUTOMLX {kind} explanation accuracy mode is only supported "
-                    "for AutoMLX models."
-                )
+        if (
+            self.spec.generate_explanations
+            and self.spec.explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX
+            and self.spec.model != SupportedModels.AutoMLX
+        ):
+            raise ValueError("AUTOMLX explanation accuracy mode is only supported for AutoMLX models.")
 
     def explain_model(self):
-        """Compute requested SHAP outputs using their own background-sampling modes."""
+        """Compute requested SHAP outputs using the shared accuracy mode."""
         self.global_explanation = {}
         self.local_explanation = {}
         self.formatted_global_explanation = None
@@ -733,45 +723,39 @@ class ForecastOperatorBaseModel(ABC):
         err_msg="Please run `python3 -m pip install shap` for model explanation.",
     )
     def _explain_with_shap(self, generate_global, generate_local):
+        if not (generate_global or generate_local):
+            return
         from shap import PermutationExplainer
 
         datetime_col_name = self.datasets._datetime_column_name
-        requested = {}
-        for kind, enabled in (("global", generate_global), ("local", generate_local)):
-            if enabled:
-                mode = getattr(self.spec, f"{kind}_explanations_accuracy_mode")
-                requested.setdefault(mode, set()).add(kind)
-
-        for mode, kinds in requested.items():
-            ratio = SpeedAccuracyMode.ratio[mode]
-            logger.info("Calculating %s explanations using %s mode", ", ".join(sorted(kinds)), mode)
-            for s_id, data_i in self.datasets.get_data_by_series(include_horizon=False).items():
-                if s_id not in self.models:
-                    logger.warning("Skipping explanations for %s: forecast unavailable.", s_id)
-                    continue
-                try:
-                    data_trimmed = data_i.tail(max(int(len(data_i) * ratio), 5)).reset_index(drop=True)
-                    data_trimmed[datetime_col_name] = data_trimmed[datetime_col_name].apply(lambda x: x.timestamp())
-                    _, encoded = _label_encode_dataframe(
-                        data_trimmed, no_encode={datetime_col_name, self.original_target_column},
-                    )
-                    explainer = PermutationExplainer(
-                        model=self.get_explain_predict_fn(series_id=s_id), masker=encoded,
-                    )
-                    if "global" in kinds:
-                        values = explainer.shap_values(encoded)
-                        if len(values):
-                            self.global_explanation[s_id] = dict(zip(
-                                data_trimmed.columns[1:],
-                                np.average(np.absolute(values[:, 1:]), axis=0),
-                            ))
-                    if "local" in kinds:
-                        self.local_explainer(explainer, s_id, datetime_col_name)
-                except Exception as exc:
-                    error = self.errors_dict.setdefault(s_id, {"model_name": self.spec.model})
-                    error["explainer_error"] = str(exc)
-                    error["explainer_error_trace"] = traceback.format_exc()
-                    logger.warning("Failed %s explanations for %s: %s", kinds, s_id, exc)
+        ratio = SpeedAccuracyMode.ratio[self.spec.explanations_accuracy_mode]
+        for s_id, data_i in self.datasets.get_data_by_series(include_horizon=False).items():
+            if s_id not in self.models:
+                logger.warning("Skipping explanations for %s: forecast unavailable.", s_id)
+                continue
+            try:
+                data_trimmed = data_i.tail(max(int(len(data_i) * ratio), 5)).reset_index(drop=True)
+                data_trimmed[datetime_col_name] = data_trimmed[datetime_col_name].apply(lambda x: x.timestamp())
+                _, encoded = _label_encode_dataframe(
+                    data_trimmed, no_encode={datetime_col_name, self.original_target_column},
+                )
+                explainer = PermutationExplainer(
+                    model=self.get_explain_predict_fn(series_id=s_id), masker=encoded,
+                )
+                if generate_global:
+                    values = explainer.shap_values(encoded)
+                    if len(values):
+                        self.global_explanation[s_id] = dict(zip(
+                            data_trimmed.columns[1:],
+                            np.average(np.absolute(values[:, 1:]), axis=0),
+                        ))
+                if generate_local:
+                    self.local_explainer(explainer, s_id, datetime_col_name)
+            except Exception as exc:
+                error = self.errors_dict.setdefault(s_id, {"model_name": self.spec.model})
+                error["explainer_error"] = str(exc)
+                error["explainer_error_trace"] = traceback.format_exc()
+                logger.warning("Failed explanations for %s: %s", s_id, exc)
 
     def local_explainer(self, kernel_explainer, series_id, datetime_col_name) -> None:
         """

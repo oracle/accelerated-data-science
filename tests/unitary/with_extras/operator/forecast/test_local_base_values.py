@@ -63,7 +63,7 @@ class TestLocalBaseValues(unittest.TestCase):
                   for offset in (10.0, 20.0)]
         future = x.tail(2)
         values, bases = MLForecastBaseModel._compute_shap_values(
-            None, future, models, ["driver"], horizon_rows=2, return_base_values=True
+            None, future, models, ["driver"], return_base_values=True
         )
         expected = [model.predict(future.iloc[[index]])[0] for index, model in enumerate(models)]
         np.testing.assert_allclose(bases + values.sum(axis=1), expected)
@@ -107,7 +107,7 @@ class TestLocalBaseValues(unittest.TestCase):
             ForecastOutputColumns.SERIES: series,
         }, index=index) for series, base in [("A", 10.0), ("B", 20.0)]]
         model = SimpleNamespace(
-            shap_data=[{"series_id": series, "global_shap_values": frame.head(1), "local_shap_values": frame.tail(2)}
+            shap_data=[{"series_id": series, "shap_values": frame}
                        for series, frame in zip(["A", "B"], frames)],
             spec=SimpleNamespace(horizon=2, generate_local_explanations=True, generate_global_explanations=True),
             dt_column_name="ds",

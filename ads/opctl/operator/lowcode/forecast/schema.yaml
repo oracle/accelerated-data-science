@@ -336,13 +336,6 @@ spec:
       meta:
         description: "Legacy default for both explanation flags. Explicit local/global flags take precedence. Defaults to false."
 
-    generate_explanation_files:
-      type: boolean
-      required: false
-      default: true
-      meta:
-        description: "Write enabled explanation outputs as CSV files. Does not disable calculation or result data."
-
     generate_local_explanations:
       type: boolean
       required: false
@@ -354,20 +347,6 @@ spec:
       required: false
       meta:
         description: "Generate global explanations. If omitted, inherits generate_explanations."
-
-    local_explanations_accuracy_mode:
-      type: string
-      required: false
-      allowed: [HIGH_ACCURACY, BALANCED, FAST_APPROXIMATE, AUTOMLX]
-      meta:
-        description: "Local explanation mode. If omitted, inherits explanations_accuracy_mode."
-
-    global_explanations_accuracy_mode:
-      type: string
-      required: false
-      allowed: [HIGH_ACCURACY, BALANCED, FAST_APPROXIMATE, AUTOMLX]
-      meta:
-        description: "Global explanation mode. If omitted, inherits explanations_accuracy_mode."
 
     explanations_accuracy_mode:
       type: string
