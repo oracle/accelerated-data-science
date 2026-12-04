@@ -122,8 +122,6 @@ class ForecastOperatorSpec(DataClassSerializable):
     explanations_accuracy_mode: str = None
     generate_local_explanations: bool = None
     generate_global_explanations: bool = None
-    local_explanations_accuracy_mode: str = None
-    global_explanations_accuracy_mode: str = None
     horizon: int = None
     model: str = None
     model_kwargs: Dict = field(default_factory=dict)
@@ -192,17 +190,10 @@ class ForecastOperatorSpec(DataClassSerializable):
         self.explanations_accuracy_mode = (
             self.explanations_accuracy_mode or SpeedAccuracyMode.FAST_APPROXIMATE
         )
-        self._local_explanations_mode_explicit = self.local_explanations_accuracy_mode is not None
-        self._global_explanations_mode_explicit = self.global_explanations_accuracy_mode is not None
         for kind in ("local", "global"):
             flag = f"generate_{kind}_explanations"
             if getattr(self, flag) is None:
                 setattr(self, flag, self.generate_explanations)
-            mode = f"{kind}_explanations_accuracy_mode"
-            if getattr(self, mode) is None:
-                setattr(self, mode, self.explanations_accuracy_mode)
-            if getattr(self, mode) not in SpeedAccuracyMode.ratio:
-                raise ValueError(f"Invalid {mode}: {getattr(self, mode)!r}")
         # Retain the legacy flag as the aggregate used by existing model/report callers.
         self.generate_explanations = (
             self.generate_local_explanations or self.generate_global_explanations

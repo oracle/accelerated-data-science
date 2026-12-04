@@ -183,18 +183,6 @@ Below is an example of a ``forecast.yaml`` file with every parameter specified:
      - Inherits generate_explanations
      - Generate global feature importance independently.
 
-   * - local_explanations_accuracy_mode
-     - string
-     - No
-     - Inherits explanations_accuracy_mode
-     - Local mode: HIGH_ACCURACY, BALANCED, FAST_APPROXIMATE or AUTOMLX.
-
-   * - global_explanations_accuracy_mode
-     - string
-     - No
-     - Inherits explanations_accuracy_mode
-     - Global mode: HIGH_ACCURACY, BALANCED, FAST_APPROXIMATE or AUTOMLX.
-
    * - explanations_accuracy_mode
      - string
      - No
@@ -355,32 +343,22 @@ Further Description
 Independent local and global explanations
 -----------------------------------------
 
-For example, enable both explanation outputs with different accuracy modes::
+For example, enable local explanations and disable global explanations::
 
     spec:
       generate_local_explanations: true
-      local_explanations_accuracy_mode: BALANCED
-      generate_global_explanations: true
-      global_explanations_accuracy_mode: HIGH_ACCURACY
-      generate_explanation_files: true
+      generate_global_explanations: false
+      explanations_accuracy_mode: BALANCED
 
-Either enable flag can be false without disabling the other output. If a flag
-is omitted it inherits ``generate_explanations`` (false by default). If a mode
-is omitted it inherits ``explanations_accuracy_mode`` (FAST_APPROXIMATE by
-default). Explicit per-output flags take precedence over the legacy flag.
-``generate_explanation_files: false`` suppresses CSV files while keeping the
-requested data in the result and report. Explanation data is generated even
-when ``generate_report: false`` suppresses the HTML report.
+Either enable flag can be false without disabling the other output. An omitted
+flag inherits ``generate_explanations`` (false by default). Explicit per-output
+flags take precedence over the legacy flag.
 
-For permutation SHAP (including ARIMA), the selected mode controls each
-output's historical background: the latest 5 rows for FAST_APPROXIMATE, the
-latest 50 percent (at least 5 rows) for BALANCED, or all rows for HIGH_ACCURACY.
-Every requested local forecast time point is explained. Matching modes share
-one explainer; different modes use separate explainers.
+Both outputs use the existing ``explanations_accuracy_mode`` setting, which
+continues to default to FAST_APPROXIMATE. The existing model-specific behavior
+of this shared setting is retained. Native AUTOMLX explanations are supported
+only by AutoMLX models; both requested outputs use the same explanation method.
 
-TreeSHAP uses exact tree attributions: the global mode controls historical
-row sampling, while local explanations always cover the complete horizon.
-Prophet, NeuralProphet, Theta and ETS retain their model-native attribution
-methods; sampling modes do not change these component-based values. AUTOMLX
-is only valid for AutoMLX models and can be selected independently for either
-output. AutoTS explanation support is unchanged and remains unavailable.
+Local SHAP outputs include the per-row ``base_value`` alongside the feature
+contributions. Tree models with a separate model for each horizon retain the
+baseline for the corresponding model. See the output documentation for details.

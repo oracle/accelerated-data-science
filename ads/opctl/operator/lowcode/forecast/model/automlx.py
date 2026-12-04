@@ -36,8 +36,6 @@ AUTOMLX_DEFAULT_SCORE_METRIC = ['neg_sym_mean_abs_percent_error',
 class AutoMLXOperatorModel(ForecastOperatorBaseModel):
     """Class representing AutoMLX operator model."""
 
-    supports_automlx_explanations = True
-
     def __init__(self, config: ForecastOperatorConfig, datasets: ForecastDatasets):
         super().__init__(config, datasets)
         self.global_explanation = {}
@@ -358,13 +356,10 @@ class AutoMLXOperatorModel(ForecastOperatorBaseModel):
         self.local_explanation = {}
         self.formatted_global_explanation = None
         self.formatted_local_explanation = None
-        native_global = self.spec.generate_global_explanations and self.spec.global_explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX
-        native_local = self.spec.generate_local_explanations and self.spec.local_explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX
-        shap_global = self.spec.generate_global_explanations and not native_global
-        shap_local = self.spec.generate_local_explanations and not native_local
-        if shap_global or shap_local:
-            self._explain_with_shap(shap_global, shap_local)
-        if not (native_global or native_local):
+        if not self.spec.generate_explanations:
+            return
+        if self.spec.explanations_accuracy_mode != SpeedAccuracyMode.AUTOMLX:
+            super().explain_model()
             return
         import automlx
         for s_id, data_i in self.datasets.get_data_by_series(include_horizon=False).items():
@@ -414,9 +409,9 @@ class AutoMLXOperatorModel(ForecastOperatorBaseModel):
                         s_id=s_id
                     )[self.spec.datetime_column.name].reset_index(drop=True)
                 )
-                if native_local:
+                if self.spec.generate_local_explanations:
                     self.local_explanation[s_id] = explanations_df
-                if native_global:
+                if self.spec.generate_global_explanations:
                     contributions = explanations_df.drop(ForecastOutputColumns.DATE, axis=1)
                     self.global_explanation[s_id] = dict(zip(
                         contributions.columns, np.nanmean(np.abs(contributions), axis=0),

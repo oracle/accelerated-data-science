@@ -113,12 +113,15 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
         for record in self.shap_data:
             series_id = record["series_id"]
             if self.spec.generate_local_explanations:
-                local = record["local_shap_values"].copy()
+                local = self.get_horizon(record["shap_values"]).copy()
                 local["Series"] = series_id
                 local.index.rename(self.dt_column_name, inplace=True)
                 self.local_explanation[series_id] = local
             if self.spec.generate_global_explanations:
-                values = record["global_shap_values"].drop(
+                values = record["shap_values"]
+                if len(values) > self.spec.horizon:
+                    values = self.drop_horizon(values)
+                values = values.drop(
                     columns=[ForecastOutputColumns.SERIES, "base_value"], errors="ignore"
                 )
                 importance = np.abs(values.mean())
@@ -199,32 +202,40 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
             shap_cols = [col for col in X.columns.tolist() if
                          col not in [ForecastOutputColumns.SERIES, self.dt_column_name]]
 
-            ratio = SpeedAccuracyMode.ratio[self.spec.global_explanations_accuracy_mode]
-            for series_id in self.datasets.list_series_ids():
-                series = X[X[ForecastOutputColumns.SERIES] == series_id]
-                history = series.iloc[:-self.spec.horizon]
-                future = series.tail(self.spec.horizon)
-                selected = []
-                if self.spec.generate_global_explanations:
-                    selected.append(history.tail(max(int(len(history) * ratio), 5)))
-                horizon_rows = len(future) if self.spec.generate_local_explanations else 0
-                if horizon_rows:
-                    selected.append(future)
-                if not selected:
-                    continue
-                series_df = pd.concat(selected).reset_index(drop=True)
-                values, base_values = self._compute_shap_values(
-                    series_df, forecast_models, shap_cols, horizon_rows=horizon_rows,
+            ratio = SpeedAccuracyMode.ratio[self.spec.explanations_accuracy_mode]
+            logger.debug(
+                "Using multiple model for all horizons"
+                if isinstance(forecast_models, list)
+                else "Using single model for all horizons"
+            )
+
+            for s_id in self.datasets.list_series_ids():
+                series_df = X[X[ForecastOutputColumns.SERIES] == s_id]
+                series_df = series_df.tail(
+                    max(int(len(series_df) * ratio), 5)
+                ).reset_index(drop=True)
+
+                shap_values, base_values = self._compute_shap_values(
+                    series_df=series_df,
+                    forecast_models=forecast_models,
+                    shap_cols=shap_cols,
                     return_base_values=True,
                 )
-                aggregated = self._aggregate_shap(pd.DataFrame(values, columns=shap_cols), series_df)
-                aggregated["base_value"] = base_values
-                split = len(aggregated) - horizon_rows
+
+                shap_df = pd.DataFrame(shap_values, columns=shap_cols)
+
+                aggregated_shap_df = self._aggregate_shap(
+                    shap_df=shap_df,
+                    series_df=series_df,
+                )
+
+                aggregated_shap_df["base_value"] = base_values
                 self.shap_data.append({
-                    "series_id": series_id,
-                    "global_shap_values": aggregated.iloc[:split],
-                    "local_shap_values": aggregated.iloc[split:],
+                    "series_id": s_id,
+                    "shap_values": aggregated_shap_df,
                 })
+
+            self.shap_data[0]['shap_values'].to_csv("shap_df", index=False)
 
         except Exception as e:
             logger.error(f"Failed to generate SHAP explanations: {e}")
@@ -236,7 +247,6 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
             series_df: pd.DataFrame,
             forecast_models,
             shap_cols,
-            horizon_rows=None,
             return_base_values=False,
     ):
         """Compute contributions and optionally the matching baseline for each row."""
@@ -251,8 +261,7 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
 
         if isinstance(forecast_models, list):
             base_explainer = shap.TreeExplainer(forecast_models[0])
-            if horizon_rows is None:
-                horizon_rows = min(len(series_df), len(forecast_models))
+            horizon_rows = min(len(series_df), len(forecast_models))
             split = len(series_df) - horizon_rows
             training_df = series_df.iloc[:split]
             horizon_df = series_df.iloc[split:]
