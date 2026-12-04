@@ -115,6 +115,9 @@ class ForecastOperatorModelFactory:
                     == SpeedAccuracyMode.FAST_APPROXIMATE
             ):
                 operator_config.spec.explanations_accuracy_mode = SpeedAccuracyMode.AUTOMLX
+                for kind in ("local", "global"):
+                    if not getattr(operator_config.spec, f"_{kind}_explanations_mode_explicit"):
+                        setattr(operator_config.spec, f"{kind}_explanations_accuracy_mode", SpeedAccuracyMode.AUTOMLX)
         if model_type not in cls._MAP:
             raise UnSupportedModelError(model_type)
         return cls._MAP[model_type](config=operator_config, datasets=datasets)

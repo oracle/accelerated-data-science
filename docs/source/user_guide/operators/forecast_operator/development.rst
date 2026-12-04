@@ -159,6 +159,15 @@ Ingesting and Interpreting Outputs
 
 The forecasting operator generates several output files: ``forecast.csv``, ``metrics.csv``, ``local_explanations.csv``, ``global_explanations.csv``, and ``report.html``.
 
+For SHAP explanations, ``local_explanations.csv`` includes ``base_value``, the
+explainer baseline for each row. Adding it to the feature contributions
+reconstructs the explained model output, subject to SHAP approximation and CSV
+rounding. Tree models with a separate model for each forecast horizon use that
+model's baseline. This column is also returned by
+``ForecastResults.get_local_explanations()``. It is excluded from global feature
+importance and from feature-percentage normalization in the HTML report.
+
+
 We will review each of these output files in turn.
 
 **forecast.csv**
