@@ -818,67 +818,44 @@ class ForecastOperatorBaseModel(ABC):
         return _custom_predict
 
     def _get_unique_filename(self, base_path: str, storage_options: dict = None) -> str:
-        """Generate a unique filename by appending a sequential number if file exists.
+        """Return a model-specific filename, adding a counter if it exists."""
+        name, ext = os.path.splitext(base_path)
+        model_suffix = f"_{self.spec.model}"
+        model_name = f"{name}{model_suffix}"
+        candidate = f"{model_name}{ext}"
+        counter = 1
 
-        Args:
-            base_path: The original file path to check
-            storage_options: Optional storage options for OCI paths
-
-        Returns:
-            A unique file path that doesn't exist
-        """
         if not ObjectStorageDetails.is_oci_path(base_path):
-            # For local files
-            directory = os.path.dirname(base_path)
-            basename = os.path.basename(base_path)
-            name, ext = os.path.splitext(basename)
-
-            model_suffix = "_" + self.spec.model
-            new_name = f"{name}{model_suffix}"
-            new_path = os.path.join(directory, f"{new_name}{ext}")
-            counter = 1
-            while os.path.exists(new_path):
-                new_path = os.path.join(directory, f"{new_name}_{counter}{ext}")
+            while os.path.exists(candidate):
+                candidate = f"{model_name}_{counter}{ext}"
                 counter += 1
-            return new_path
-        else:
-            # For OCI paths, we need to list objects and check
-            try:
-                from oci.object_storage import ObjectStorageClient
+            return candidate
 
-                client = ObjectStorageClient(config=storage_options)
+        from oci.exceptions import ServiceError
 
-                # Parse OCI path components
-                bucket_name = ObjectStorageDetails.get_bucket_name(base_path)
-                namespace = ObjectStorageDetails.get_namespace(base_path)
-                object_name = ObjectStorageDetails.get_object_name(base_path)
+        try:
+            location = ObjectStorageDetails.from_path(base_path, auth=storage_options)
+            client = location.os_client
+            object_base = os.path.splitext(location.filepath)[0] + model_suffix
+            object_name = f"{object_base}{ext}"
+            while True:
+                try:
+                    client.head_object(location.namespace, location.bucket, object_name)
+                except ServiceError as error:
+                    if error.status == 404:
+                        return candidate
+                    raise
+                candidate = f"{model_name}_{counter}{ext}"
+                object_name = f"{object_base}_{counter}{ext}"
+                counter += 1
+        except Exception as error:
+            logger.warning(
+                "Could not check OCI output existence (%s). Using model-specific path %s.",
+                type(error).__name__,
+                candidate,
+            )
+            return candidate
 
-                name, ext = os.path.splitext(object_name)
-
-                model_suffix = "_" + self.spec.model
-                new_name = f"{name}{model_suffix}"
-                new_object_name = f"{new_name}{ext}"
-                counter = 1
-                while True:
-                    try:
-                        # Try to head the object to see if it exists
-                        client.head_object(namespace, bucket_name, new_object_name)
-                        # If we get here, the object exists
-                        new_object_name = f"{new_name}_{counter}{ext}"
-                        counter += 1
-                    except:
-                        # Object doesn't exist, we can use this name
-                        break
-
-                # Reconstruct the full path
-                return ObjectStorageDetails.get_path(
-                    namespace, bucket_name, new_object_name
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Error checking OCI path existence: {e}. Using original path."
-                )
-                return base_path
 
     def generate_explanation_report_from_data(self, normalize_local=False):
         """Format requested outputs and return only their available report sections."""
