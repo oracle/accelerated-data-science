@@ -5,7 +5,9 @@
 
 import logging
 import traceback
+from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 import pmdarima as pm
 import report_creator as rc
@@ -200,6 +202,45 @@ class ArimaOperatorModel(ForecastOperatorBaseModel):
         return (
             model_description,
             other_sections,
+        )
+
+    def _explain_local_series(self, background, series_id, datetime_col_name, explainer=None):
+        from shap import PermutationExplainer
+
+        model_info = self.models[series_id]
+        model = model_info["model"]
+        columns = model_info["predict_component_cols"]
+        horizon = self.datasets.get_horizon_at_series(s_id=series_id)
+        contributions = pd.DataFrame(0.0, index=range(len(horizon)), columns=horizon.columns)
+
+        if len(columns):
+            encoder = model_info["le"]
+            historical_drivers = encoder.transform(background.loc[:, columns].copy())
+            future_drivers = encoder.transform(
+                horizon.set_index(datetime_col_name).loc[:, columns].copy()
+            ).astype(float)
+            base_values = []
+            for step in range(1, len(horizon) + 1):
+                prefix = future_drivers.iloc[:step].copy()
+
+                @lru_cache(maxsize=4096)
+                def predict_scenario(scenario):
+                    prefix.iloc[-1] = scenario
+                    return np.asarray(model.predict(n_periods=step, X=prefix))[-1]
+
+                def predict_at_step(scenarios):
+                    # Each masked row is an alternative for the same forecast step.
+                    return np.array([predict_scenario(tuple(row)) for row in np.asarray(scenarios)])
+
+                step_explainer = PermutationExplainer(predict_at_step, historical_drivers)
+                explanation = step_explainer(future_drivers.iloc[[step - 1]])
+                contributions.loc[step - 1, columns] = explanation.values[0]
+                base_values.append(explanation.base_values[0])
+        else:
+            base_values = model.predict(n_periods=len(horizon))
+
+        self.local_explanation[series_id] = self._format_local_explanation(
+            contributions, base_values, horizon[datetime_col_name], datetime_col_name,
         )
 
     def get_explain_predict_fn(self, series_id):

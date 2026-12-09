@@ -280,6 +280,7 @@ spec:
                     fcst=SimpleNamespace(
                         preprocess=Mock(return_value=(data[['Driver']].copy(), data['Sales'])),
                         models_={'forecast': 'tree'},
+                        ts=None,
                     ),
                     date_col='Date', dt_column_name='Date', original_target_column='Sales',
                     datasets=SimpleNamespace(list_series_ids=lambda: ['A']),
@@ -288,7 +289,7 @@ spec:
                     errors_dict={},
                 )
                 with patch.object(pd.DataFrame, 'to_csv') as debug_csv:
-                    MLForecastBaseModel._generate_shap_tree_explanations(model)
+                    MLForecastBaseModel._generate_global_tree_explanations(model)
                 self.assertFalse(model.errors_dict)
                 debug_csv.assert_called_once_with('shap_df', index=False)
                 self.assertIn('base_value', model.shap_data[0]['shap_values'])

@@ -3,6 +3,7 @@
 # Copyright (c) 2024 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0 as shown at https://oss.oracle.com/licenses/upl/
 
+import copy
 import traceback
 from abc import ABC, abstractmethod
 
@@ -30,6 +31,8 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
         self.data_train = self.datasets.get_all_data_long(include_horizon=False)
         self.data_test = self.datasets.get_all_data_long_forecast_horizon()
         self.full_dataset_with_prediction = None
+        self.shap_data = []
+        self.local_shap_data = {}
         self.model_name = ""
         self.model_description = ""
         self.models = {}
@@ -105,18 +108,15 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
         return self.forecast_output.get_forecast_long()
 
     def explain_model(self):
-        self.local_explanation = {}
+        self.local_explanation = (
+            self.local_shap_data.copy() if self.spec.generate_local_explanations else {}
+        )
         self.global_explanation = {}
         self.formatted_global_explanation = None
         self.formatted_local_explanation = None
         global_expl = []
         for record in self.shap_data:
             series_id = record["series_id"]
-            if self.spec.generate_local_explanations:
-                local = self.get_horizon(record["shap_values"]).copy()
-                local["Series"] = series_id
-                local.index.rename(self.dt_column_name, inplace=True)
-                self.local_explanation[series_id] = local
             if self.spec.generate_global_explanations:
                 values = record["shap_values"]
                 if len(values) > self.spec.horizon:
@@ -175,7 +175,91 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
         return model_description, all_sections
 
     def _generate_shap_tree_explanations(self):
-        """Generate SHAP explanations for the model (handles both single and recursive models)."""
+        self.shap_data = []
+        self.local_shap_data = {}
+        if self.spec.generate_local_explanations:
+            local = self._local_tree_explanations()
+            self.local_shap_data = {
+                series_id: frame
+                for series_id, frame in local.groupby(ForecastOutputColumns.SERIES, sort=False)
+            }
+        if self.spec.generate_global_explanations:
+            self._generate_global_tree_explanations()
+
+    def _predict_with_local_features(self, fcst, **kwargs):
+        """Capture the point forecast's actual feature inputs when local SHAP is requested."""
+        if not self.spec.generate_local_explanations:
+            return fcst.predict(**kwargs)
+
+        point_model = fcst.models_["forecast"]
+        batches_per_model = 1 if isinstance(point_model, list) else kwargs["h"]
+        first_batch = list(fcst.models_).index("forecast") * batches_per_model
+        batches = []
+        batch_number = 0
+
+        def capture(features):
+            nonlocal batch_number
+            if first_batch <= batch_number < first_batch + batches_per_model:
+                batches.append(features.copy())
+            batch_number += 1
+            return features
+
+        forecast = fcst.predict(before_predict_callback=capture, **kwargs)
+        self._local_feature_batches = batches
+        self._local_forecast_keys = forecast[[ForecastOutputColumns.SERIES, self.date_col]].copy()
+        return forecast
+
+    def _local_tree_explanations(self):
+        """Explain every point forecast using its estimator, feature row and target units."""
+        horizon = self.spec.horizon
+        point_model = self.fcst.models_["forecast"]
+        batches = self._local_feature_batches
+        if isinstance(point_model, list):
+            # Direct models share the feature row evaluated at the forecast origin.
+            features, = batches
+            explainers = [shap.TreeExplainer(model) for model in point_model]
+            batches = [features] * horizon
+        else:
+            explainers = [shap.TreeExplainer(point_model)] * horizon
+        if len(batches) != horizon or len(explainers) != horizon:
+            raise ValueError("Local explanations require feature rows for the full forecast horizon.")
+
+        values_by_step = []
+        baselines_by_step = []
+        for explainer, features in zip(explainers, batches):
+            values_by_step.append(explainer.shap_values(features))
+            baselines_by_step.append(np.asarray(explainer.expected_value).item())
+        values = np.stack(values_by_step, axis=1).astype(float)
+        baselines = np.broadcast_to(baselines_by_step, values.shape[:2]).copy()
+        self._restore_local_target_units(values, baselines)
+
+        keys = self._local_forecast_keys
+        shap_df = pd.DataFrame(
+            values.reshape(len(keys), -1), columns=batches[0].columns,
+        )
+        local = self._aggregate_shap(shap_df, keys, include_all=True)
+        local["base_value"] = baselines.reshape(-1)
+        return local
+
+    def _restore_local_target_units(self, values, baselines):
+        """Undo target differences while assigning observed history to the baseline."""
+        from mlforecast.grouped_array import GroupedArray
+
+        series_count, horizon = baselines.shape
+        indptr = np.arange(series_count + 1) * horizon
+        ts = self.fcst.ts
+        for transform in reversed(ts.target_transforms or []):
+            baseline_array = GroupedArray(
+                baselines.ravel().astype(ts.ga.data.dtype), indptr,
+            )
+            baselines[:] = transform.inverse_transform(baseline_array).data.reshape(baselines.shape)
+            for period in reversed(transform.differences):
+                # Restored earlier forecasts contribute when the lag is inside the horizon.
+                for step in range(period, horizon):
+                    values[:, step] += values[:, step - period]
+
+    def _generate_global_tree_explanations(self):
+        """Compute the sampled tree contributions used for global importance."""
         dataset = self.full_dataset_with_prediction
         model_kwargs = self.spec.model_kwargs
         try:
@@ -184,7 +268,9 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
                                 ForecastOutputColumns.SERIES
                             ] + dataset.select_dtypes(exclude=["object"]).columns.to_list()
 
-            X, y = self.fcst.preprocess(
+            forecast = copy.copy(self.fcst)
+            forecast.ts = copy.deepcopy(self.fcst.ts)
+            X, _ = forecast.preprocess(
                 df=dataset[model_columns],
                 id_col=ForecastOutputColumns.SERIES,
                 time_col=self.date_col,
@@ -286,7 +372,7 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
             return ForecastOutputColumns.DATE_IMPORTANCE
         return feature_name
 
-    def _aggregate_shap(self, shap_df: pd.DataFrame, series_df: pd.DataFrame):
+    def _aggregate_shap(self, shap_df: pd.DataFrame, series_df: pd.DataFrame, include_all=False):
         aggregated_shap = {}
 
         for col in shap_df.columns:
@@ -303,9 +389,11 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
             series_df[self.dt_column_name].values
         )
 
-        cls = self.full_dataset_with_prediction.columns.tolist() + [ForecastOutputColumns.DATE_IMPORTANCE]
-        cls = [c for c in cls if c in aggregated_shap_df.columns]
-        aggregated_shap_df = aggregated_shap_df[cls]
+        columns = self.full_dataset_with_prediction.columns.tolist() + [ForecastOutputColumns.DATE_IMPORTANCE]
+        columns = [col for col in columns if col in aggregated_shap_df.columns]
+        if include_all:
+            columns.extend(col for col in aggregated_shap_df.columns if col not in columns)
+        aggregated_shap_df = aggregated_shap_df[columns]
         aggregated_shap_df.set_index(self.dt_column_name, inplace=True)
 
         return aggregated_shap_df

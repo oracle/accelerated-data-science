@@ -734,28 +734,44 @@ class ForecastOperatorBaseModel(ABC):
                 logger.warning("Skipping explanations for %s: forecast unavailable.", s_id)
                 continue
             try:
-                data_trimmed = data_i.tail(max(int(len(data_i) * ratio), 5)).reset_index(drop=True)
-                data_trimmed[datetime_col_name] = data_trimmed[datetime_col_name].apply(lambda x: x.timestamp())
-                _, encoded = _label_encode_dataframe(
-                    data_trimmed, no_encode={datetime_col_name, self.original_target_column},
-                )
-                explainer = PermutationExplainer(
-                    model=self.get_explain_predict_fn(series_id=s_id), masker=encoded,
-                )
+                background = data_i.tail(max(int(len(data_i) * ratio), 5)).reset_index(drop=True)
+                explainer = None
                 if generate_global:
+                    encoded = self._encode_shap_background(background, datetime_col_name)
+                    explainer = PermutationExplainer(
+                        model=self.get_explain_predict_fn(series_id=s_id), masker=encoded,
+                    )
                     values = explainer.shap_values(encoded)
                     if len(values):
                         self.global_explanation[s_id] = dict(zip(
-                            data_trimmed.columns[1:],
+                            encoded.columns[1:],
                             np.average(np.absolute(values[:, 1:]), axis=0),
                         ))
                 if generate_local:
-                    self.local_explainer(explainer, s_id, datetime_col_name)
+                    self._explain_local_series(background, s_id, datetime_col_name, explainer)
             except Exception as exc:
                 error = self.errors_dict.setdefault(s_id, {"model_name": self.spec.model})
                 error["explainer_error"] = str(exc)
                 error["explainer_error_trace"] = traceback.format_exc()
                 logger.warning("Failed explanations for %s: %s", s_id, exc)
+
+    def _encode_shap_background(self, background, datetime_col_name):
+        data = background.copy()
+        data[datetime_col_name] = data[datetime_col_name].apply(lambda value: value.timestamp())
+        _, encoded = _label_encode_dataframe(
+            data, no_encode={datetime_col_name, self.original_target_column},
+        )
+        return encoded
+
+    def _explain_local_series(self, background, series_id, datetime_col_name, explainer=None):
+        from shap import PermutationExplainer
+
+        if explainer is None:
+            explainer = PermutationExplainer(
+                model=self.get_explain_predict_fn(series_id=series_id),
+                masker=self._encode_shap_background(background, datetime_col_name),
+            )
+        self.local_explainer(explainer, series_id, datetime_col_name)
 
     def local_explainer(self, kernel_explainer, series_id, datetime_col_name) -> None:
         """
@@ -765,10 +781,9 @@ class ForecastOperatorBaseModel(ABC):
         ----------
             kernel_explainer: The kernel explainer object to use for generating explanations.
         """
-        data = self.datasets.get_horizon_at_series(s_id=series_id)
-        # columns that were dropped in train_model in arima, should be dropped here as well
+        horizon = self.datasets.get_horizon_at_series(s_id=series_id).reset_index(drop=True)
+        data = horizon.copy()
         data[datetime_col_name] = datetime_to_seconds(data[datetime_col_name])
-        data = data.reset_index(drop=True)
 
         # Explainer fails when boolean columns are passed
         _, data = _label_encode_dataframe(
@@ -777,26 +792,21 @@ class ForecastOperatorBaseModel(ABC):
         # Generate local SHAP values using the kernel explainer
         local_shap = kernel_explainer(data)
 
-        # Convert the SHAP values into a DataFrame
-        local_kernel_explnr_df = pd.DataFrame(
-            local_shap.values, columns=data.columns
+        contributions = pd.DataFrame(local_shap.values, columns=data.columns)
+        self.local_explanation[series_id] = ForecastOperatorBaseModel._format_local_explanation(
+            contributions, local_shap.base_values, horizon[datetime_col_name], datetime_col_name,
         )
 
+    @staticmethod
+    def _format_local_explanation(contributions, base_values, dates, datetime_col_name):
         # Keep the date contribution when the timestamp output uses the same column name.
         if datetime_col_name == ForecastOutputColumns.DATE:
-            local_kernel_explnr_df.rename(
+            contributions.rename(
                 columns={datetime_col_name: ForecastOutputColumns.DATE_IMPORTANCE}, inplace=True,
             )
-
-        local_kernel_explnr_df["base_value"] = np.asarray(local_shap.base_values).squeeze()
-
-        # Add date column to local explanation DataFrame
-        local_kernel_explnr_df[ForecastOutputColumns.DATE] = (
-            self.datasets.get_horizon_at_series(s_id=series_id)[
-                self.spec.datetime_column.name
-            ].reset_index(drop=True)
-        )
-        self.local_explanation[series_id] = local_kernel_explnr_df
+        contributions["base_value"] = np.asarray(base_values).reshape(-1)
+        contributions[ForecastOutputColumns.DATE] = dates.to_numpy()
+        return contributions
 
     def get_explain_predict_fn(self, series_id, fcst_col_name="yhat"):
         def _custom_predict(

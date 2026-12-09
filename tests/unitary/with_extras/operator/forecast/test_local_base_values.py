@@ -124,11 +124,10 @@ class TestLocalBaseValues(unittest.TestCase):
             ForecastOutputColumns.SERIES: series,
         }, index=index) for series, base in [("A", 10.0), ("B", 20.0)]]
         model = SimpleNamespace(
+            local_shap_data={series: frame.tail(2) for series, frame in zip(["A", "B"], frames)},
             shap_data=[{"series_id": series, "shap_values": frame}
                        for series, frame in zip(["A", "B"], frames)],
             spec=SimpleNamespace(horizon=2, generate_local_explanations=True, generate_global_explanations=True),
-            dt_column_name="ds",
-            get_horizon=lambda frame: frame.tail(2).copy(),
             drop_horizon=lambda frame: frame.head(-2),
         )
         MLForecastBaseModel.explain_model(model)
