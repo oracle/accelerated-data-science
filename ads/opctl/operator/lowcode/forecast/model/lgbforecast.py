@@ -109,7 +109,8 @@ class LGBForecastOperatorModel(MLForecastBaseModel):
             )
             future_exog_df = future_exog_df.fillna(0)
 
-            self.outputs = fcst.predict(
+            self.outputs = self._predict_with_local_features(
+                fcst,
                 h=self.spec.horizon,
                 X_df=future_exog_df,
             )
