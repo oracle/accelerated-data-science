@@ -229,6 +229,7 @@ class MLForecastBaseModel(ForecastOperatorBaseModel, ABC):
         for explainer, features in zip(explainers, batches):
             values_by_step.append(explainer.shap_values(features))
             baselines_by_step.append(np.asarray(explainer.expected_value).item())
+        # Keep the axes in series, forecast step, and feature order for the export.
         values = np.stack(values_by_step, axis=1).astype(float)
         baselines = np.broadcast_to(baselines_by_step, values.shape[:2]).copy()
         self._restore_local_target_units(values, baselines)
