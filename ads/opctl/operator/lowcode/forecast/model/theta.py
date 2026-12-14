@@ -456,10 +456,10 @@ class ThetaOperatorModel(UnivariateForecasterOperatorModel):
                 global_explanation_section, local_explanation_section = self.generate_explanation_report_from_data()
 
                 # Append the global explanation text and section to the "all_sections" list
-                all_sections = all_sections + [
-                    global_explanation_section,
-                    local_explanation_section,
-                ]
+                all_sections.extend(
+                    section for section in (global_explanation_section, local_explanation_section)
+                    if section is not None
+                )
 
             except Exception as e:
                 logger.warning(f"Failed to generate Explanations with error: {e}.")

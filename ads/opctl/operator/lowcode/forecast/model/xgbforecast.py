@@ -93,7 +93,8 @@ class XGBForecastOperatorModel(MLForecastBaseModel):
                 ignore_index=True,
             ).fillna(0)
 
-            forecast = fcst.predict(
+            forecast = self._predict_with_local_features(
+                fcst,
                 h=self.spec.horizon,
                 X_df=predict_df,
                 level=[level]

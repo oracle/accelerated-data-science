@@ -169,7 +169,19 @@ Below is an example of a ``forecast.yaml`` file with every parameter specified:
      - boolean
      - No
      - false
-     - Toggle local and global explanations.
+     - Legacy default for both explanation flags. Explicit local/global flags override it.
+
+   * - generate_local_explanations
+     - boolean
+     - No
+     - Inherits generate_explanations
+     - Generate per-forecast local attributions independently.
+
+   * - generate_global_explanations
+     - boolean
+     - No
+     - Inherits generate_explanations
+     - Generate global feature importance independently.
 
    * - explanations_accuracy_mode
      - string
@@ -327,3 +339,26 @@ Further Description
                 * **scaling_metric**: The metric used for scaling actions. e.g. ``CPU_UTILIZATION`` or  ``MEMORY_UTILIZATION``
                 * **scale_in_threshold**: The utilization percentage below which the instances will scale in (reduce).
                 * **scale_out_threshold**: The utilization percentage above which the instances will scale out (increase).
+
+Independent local and global explanations
+-----------------------------------------
+
+For example, enable local explanations and disable global explanations::
+
+    spec:
+      generate_local_explanations: true
+      generate_global_explanations: false
+      explanations_accuracy_mode: BALANCED
+
+Either enable flag can be false without disabling the other output. An omitted
+flag inherits ``generate_explanations`` (false by default). Explicit per-output
+flags take precedence over the legacy flag.
+
+Both outputs use the existing ``explanations_accuracy_mode`` setting, which
+continues to default to FAST_APPROXIMATE. The existing model-specific behavior
+of this shared setting is retained. Native AUTOMLX explanations are supported
+only by AutoMLX models; both requested outputs use the same explanation method.
+
+Local SHAP outputs include the per-row ``base_value`` alongside the feature
+contributions. Tree models with a separate model for each horizon retain the
+baseline for the corresponding model. See the output documentation for details.

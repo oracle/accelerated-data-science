@@ -181,6 +181,8 @@ class ModelEvaluator:
         backtest_spec["output_directory"] = {"url": output_file_path}
         backtest_spec["target_category_columns"] = [DataColumns.Series]
         backtest_spec["generate_explanations"] = False
+        backtest_spec["generate_local_explanations"] = False
+        backtest_spec["generate_global_explanations"] = False
         backtest_spec["generate_model_parameters"] = False
         backtest_spec["generate_model_pickle"] = False
         backtest_spec["what_if_analysis"] = None

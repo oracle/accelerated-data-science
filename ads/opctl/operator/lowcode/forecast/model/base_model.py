@@ -161,11 +161,7 @@ class ForecastOperatorBaseModel(ABC):
             report_sections = []
 
             if self.spec.generate_report:
-                # build the report
-                (
-                    model_description,
-                    other_sections,
-                ) = self._generate_report()
+                model_description, other_sections = self._generate_report()
                 header_section = rc.Block(
                     rc.Heading(self.spec.report_title, level=1),
                     rc.Text(
@@ -586,61 +582,27 @@ class ForecastOperatorBaseModel(ABC):
                         f"Attempted to generate the {self.spec.test_metrics_filename} file with the test metrics, however the test metrics could not be properly generated."
                     )
 
-        # explanations csv reports
-        if self.spec.generate_explanations:
-            try:
-                if not self.formatted_global_explanation.empty:
-                    # Round to 4 decimal places before writing
-                    global_expl_rounded = self.formatted_global_explanation.copy()
-                    global_expl_rounded = global_expl_rounded.apply(
-                        lambda col: np.round(col, 4)
-                        if np.issubdtype(col.dtype, np.number)
-                        else col
-                    )
-                    if self.spec.generate_explanation_files:
-                        global_exp_path = get_path(
-                            self.spec.global_explanation_filename
-                        )
-                        write_data(
-                            data=global_expl_rounded,
-                            filename=global_exp_path,
-                            format="csv",
-                            storage_options=storage_options,
-                            index=True,
-                        )
-                    results.set_global_explanations(global_expl_rounded)
-                else:
-                    logger.warning(
-                        f"Attempted to generate global explanations for the {self.spec.global_explanation_filename} file, but an issue occurred in formatting the explanations."
-                    )
-
-                if not self.formatted_local_explanation.empty:
-                    # Round to 4 decimal places before writing
-                    local_expl_rounded = self.formatted_local_explanation.copy()
-                    local_expl_rounded = local_expl_rounded.apply(
-                        lambda col: np.round(col, 4)
-                        if np.issubdtype(col.dtype, np.number)
-                        else col
-                    )
-                    if self.spec.generate_explanation_files:
-                        local_exp_path = get_path(self.spec.local_explanation_filename)
-                        write_data(
-                            data=local_expl_rounded,
-                            filename=local_exp_path,
-                            format="csv",
-                            storage_options=storage_options,
-                            index=True,
-                        )
-                    results.set_local_explanations(local_expl_rounded)
-                else:
-                    logger.warning(
-                        f"Attempted to generate local explanations for the {self.spec.local_explanation_filename} file, but an issue occurred in formatting the explanations."
-                    )
-            except AttributeError as e:
-                logger.warning(
-                    "Unable to generate explanations for this model type or for this dataset."
+        # Each explanation can be requested independently of the other.
+        for kind, frame, filename, setter in (
+            ("global", self.formatted_global_explanation,
+             self.spec.global_explanation_filename, results.set_global_explanations),
+            ("local", self.formatted_local_explanation,
+             self.spec.local_explanation_filename, results.set_local_explanations),
+        ):
+            if not getattr(self.spec, f"generate_{kind}_explanations"):
+                continue
+            if frame is None or frame.empty:
+                logger.warning("No %s explanations are available for this run.", kind)
+                continue
+            rounded = frame.copy()
+            numeric = rounded.select_dtypes(include=[np.number]).columns
+            rounded[numeric] = rounded[numeric].round(4)
+            if self.spec.generate_explanation_files:
+                write_data(
+                    data=rounded, filename=get_path(filename), format="csv",
+                    storage_options=storage_options, index=True,
                 )
-                logger.debug(f"Got error: {e.args}")
+            setter(rounded)
 
         if self.spec.generate_model_parameters:
             # model params
@@ -738,115 +700,78 @@ class ForecastOperatorBaseModel(ABC):
 
     def _validate_automlx_explanation_mode(self):
         if (
-            self.spec.model != SupportedModels.AutoMLX
+            self.spec.generate_explanations
             and self.spec.explanations_accuracy_mode == SpeedAccuracyMode.AUTOMLX
+            and self.spec.model != SupportedModels.AutoMLX
         ):
-            raise ValueError(
-                "AUTOMLX explanation accuracy mode is only supported for AutoMLX models. "
-                "Please select mode other than AUTOMLX from the available explanations_accuracy_mode options"
-                f"\nPlease refer to the troubleshooting guide at {TROUBLESHOOTING_GUIDE} for resolution steps."
-            )
+            raise ValueError("AUTOMLX explanation accuracy mode is only supported for AutoMLX models.")
+
+    def explain_model(self):
+        """Compute requested SHAP outputs using the shared accuracy mode."""
+        self.global_explanation = {}
+        self.local_explanation = {}
+        self.formatted_global_explanation = None
+        self.formatted_local_explanation = None
+        self._validate_automlx_explanation_mode()
+        self._explain_with_shap(
+            self.spec.generate_global_explanations,
+            self.spec.generate_local_explanations,
+        )
 
     @runtime_dependency(
         module="shap",
-        err_msg=(
-            "Please run `python3 -m pip install shap` to install the required dependencies for model explanation."
-        ),
+        err_msg="Please run `python3 -m pip install shap` for model explanation.",
     )
-    def explain_model(self):
-        """
-        Generates an explanation for the model by using the SHAP (Shapley Additive exPlanations) library.
-        This function calculates the SHAP values for each feature in the dataset and stores the results in the `global_explanation` dictionary.
-
-        Returns
-        -------
-            dict: A dictionary containing the global explanation for each feature in the dataset.
-                    The keys are the feature names and the values are the average absolute SHAP values.
-        """
+    def _explain_with_shap(self, generate_global, generate_local):
+        if not (generate_global or generate_local):
+            return
         from shap import PermutationExplainer
 
         datetime_col_name = self.datasets._datetime_column_name
-
-        exp_start_time = time.time()
-        global_ex_time = 0
-        local_ex_time = 0
-        logger.info(
-            f"Calculating explanations using {self.spec.explanations_accuracy_mode} mode"
-        )
         ratio = SpeedAccuracyMode.ratio[self.spec.explanations_accuracy_mode]
-
-        # validate the automlx mode is use for automlx model
-        self._validate_automlx_explanation_mode()
-
-        for s_id, data_i in self.datasets.get_data_by_series(
-            include_horizon=False
-        ).items():
-            if s_id in self.models:
-                try:
-                    explain_predict_fn = self.get_explain_predict_fn(series_id=s_id)
-                    data_trimmed = data_i.tail(
-                        max(int(len(data_i) * ratio), 5)
-                    ).reset_index(drop=True)
-                    data_trimmed[datetime_col_name] = data_trimmed[
-                        datetime_col_name
-                    ].apply(lambda x: x.timestamp())
-
-                    # Explainer fails when boolean columns are passed
-
-                    _, data_trimmed_encoded = _label_encode_dataframe(
-                        data_trimmed,
-                        no_encode={datetime_col_name, self.original_target_column},
+        for s_id, data_i in self.datasets.get_data_by_series(include_horizon=False).items():
+            if s_id not in self.models:
+                logger.warning("Skipping explanations for %s: forecast unavailable.", s_id)
+                continue
+            try:
+                background = data_i.tail(max(int(len(data_i) * ratio), 5)).reset_index(drop=True)
+                explainer = None
+                if generate_global:
+                    encoded = self._encode_shap_background(background, datetime_col_name)
+                    explainer = PermutationExplainer(
+                        model=self.get_explain_predict_fn(series_id=s_id), masker=encoded,
                     )
+                    values = explainer.shap_values(encoded)
+                    if len(values):
+                        self.global_explanation[s_id] = dict(zip(
+                            encoded.columns[1:],
+                            np.average(np.absolute(values[:, 1:]), axis=0),
+                        ))
+                if generate_local:
+                    self._explain_local_series(background, s_id, datetime_col_name, explainer)
+            except Exception as exc:
+                error = self.errors_dict.setdefault(s_id, {"model_name": self.spec.model})
+                error["explainer_error"] = str(exc)
+                error["explainer_error_trace"] = traceback.format_exc()
+                logger.warning("Failed explanations for %s: %s", s_id, exc)
 
-                    kernel_explnr = PermutationExplainer(
-                        model=explain_predict_fn, masker=data_trimmed_encoded
-                    )
-                    kernel_explnr_vals = kernel_explnr.shap_values(data_trimmed_encoded)
-                    exp_end_time = time.time()
-                    global_ex_time = global_ex_time + exp_end_time - exp_start_time
-                    self.local_explainer(
-                        kernel_explnr,
-                        series_id=s_id,
-                        datetime_col_name=datetime_col_name,
-                    )
-                    local_ex_time = local_ex_time + time.time() - exp_end_time
-
-                    if not len(kernel_explnr_vals):
-                        logger.warning(
-                            "No explanations generated. Ensure that additional data has been provided."
-                        )
-                    else:
-                        self.global_explanation[s_id] = dict(
-                            zip(
-                                data_trimmed.columns[1:],
-                                np.average(
-                                    np.absolute(kernel_explnr_vals[:, 1:]), axis=0
-                                ),
-                            )
-                        )
-                except Exception as e:
-                    if s_id in self.errors_dict:
-                        self.errors_dict[s_id]["explainer_error"] = str(e)
-                        self.errors_dict[s_id]["explainer_error_trace"] = (
-                            traceback.format_exc()
-                        )
-                    else:
-                        self.errors_dict[s_id] = {
-                            "model_name": self.spec.model,
-                            "explainer_error": str(e),
-                            "explainer_error_trace": traceback.format_exc(),
-                        }
-            else:
-                logger.warning(
-                    f"Skipping explanations for {s_id}, as forecast was not generated."
-                )
-
-        logger.info(
-            "Global explanations generation completed in %s seconds", global_ex_time
+    def _encode_shap_background(self, background, datetime_col_name):
+        data = background.copy()
+        data[datetime_col_name] = data[datetime_col_name].apply(lambda value: value.timestamp())
+        _, encoded = _label_encode_dataframe(
+            data, no_encode={datetime_col_name, self.original_target_column},
         )
-        logger.info(
-            "Local explanations generation completed in %s seconds", local_ex_time
-        )
+        return encoded
+
+    def _explain_local_series(self, background, series_id, datetime_col_name, explainer=None):
+        from shap import PermutationExplainer
+
+        if explainer is None:
+            explainer = PermutationExplainer(
+                model=self.get_explain_predict_fn(series_id=series_id),
+                masker=self._encode_shap_background(background, datetime_col_name),
+            )
+        self.local_explainer(explainer, series_id, datetime_col_name)
 
     def local_explainer(self, kernel_explainer, series_id, datetime_col_name) -> None:
         """
@@ -856,30 +781,32 @@ class ForecastOperatorBaseModel(ABC):
         ----------
             kernel_explainer: The kernel explainer object to use for generating explanations.
         """
-        data = self.datasets.get_horizon_at_series(s_id=series_id)
-        # columns that were dropped in train_model in arima, should be dropped here as well
+        horizon = self.datasets.get_horizon_at_series(s_id=series_id).reset_index(drop=True)
+        data = horizon.copy()
         data[datetime_col_name] = datetime_to_seconds(data[datetime_col_name])
-        data = data.reset_index(drop=True)
 
         # Explainer fails when boolean columns are passed
         _, data = _label_encode_dataframe(
             data, no_encode={datetime_col_name, self.original_target_column}
         )
         # Generate local SHAP values using the kernel explainer
-        local_kernel_explnr_vals = kernel_explainer.shap_values(data)
+        local_shap = kernel_explainer(data)
 
-        # Convert the SHAP values into a DataFrame
-        local_kernel_explnr_df = pd.DataFrame(
-            local_kernel_explnr_vals, columns=data.columns
+        contributions = pd.DataFrame(local_shap.values, columns=data.columns)
+        self.local_explanation[series_id] = ForecastOperatorBaseModel._format_local_explanation(
+            contributions, local_shap.base_values, horizon[datetime_col_name], datetime_col_name,
         )
 
-        # Add date column to local explanation DataFrame
-        local_kernel_explnr_df[ForecastOutputColumns.DATE] = (
-            self.datasets.get_horizon_at_series(s_id=series_id)[
-                self.spec.datetime_column.name
-            ].reset_index(drop=True)
-        )
-        self.local_explanation[series_id] = local_kernel_explnr_df
+    @staticmethod
+    def _format_local_explanation(contributions, base_values, dates, datetime_col_name):
+        # Keep the date contribution when the timestamp output uses the same column name.
+        if datetime_col_name == ForecastOutputColumns.DATE:
+            contributions.rename(
+                columns={datetime_col_name: ForecastOutputColumns.DATE_IMPORTANCE}, inplace=True,
+            )
+        contributions["base_value"] = np.asarray(base_values).reshape(-1)
+        contributions[ForecastOutputColumns.DATE] = dates.to_numpy()
+        return contributions
 
     def get_explain_predict_fn(self, series_id, fcst_col_name="yhat"):
         def _custom_predict(
@@ -901,99 +828,86 @@ class ForecastOperatorBaseModel(ABC):
         return _custom_predict
 
     def _get_unique_filename(self, base_path: str, storage_options: dict = None) -> str:
-        """Generate a unique filename by appending a sequential number if file exists.
+        """Return a model-specific filename, adding a counter if it exists."""
+        name, ext = os.path.splitext(base_path)
+        model_suffix = f"_{self.spec.model}"
+        model_name = f"{name}{model_suffix}"
+        candidate = f"{model_name}{ext}"
+        counter = 1
 
-        Args:
-            base_path: The original file path to check
-            storage_options: Optional storage options for OCI paths
-
-        Returns:
-            A unique file path that doesn't exist
-        """
         if not ObjectStorageDetails.is_oci_path(base_path):
-            # For local files
-            directory = os.path.dirname(base_path)
-            basename = os.path.basename(base_path)
-            name, ext = os.path.splitext(basename)
-
-            model_suffix = "_" + self.spec.model
-            new_name = f"{name}{model_suffix}"
-            new_path = os.path.join(directory, f"{new_name}{ext}")
-            counter = 1
-            while os.path.exists(new_path):
-                new_path = os.path.join(directory, f"{new_name}_{counter}{ext}")
+            while os.path.exists(candidate):
+                candidate = f"{model_name}_{counter}{ext}"
                 counter += 1
-            return new_path
-        else:
-            # For OCI paths, we need to list objects and check
-            try:
-                from oci.object_storage import ObjectStorageClient
+            return candidate
 
-                client = ObjectStorageClient(config=storage_options)
+        from oci.exceptions import ServiceError
 
-                # Parse OCI path components
-                bucket_name = ObjectStorageDetails.get_bucket_name(base_path)
-                namespace = ObjectStorageDetails.get_namespace(base_path)
-                object_name = ObjectStorageDetails.get_object_name(base_path)
-
-                name, ext = os.path.splitext(object_name)
-
-                model_suffix = "_" + self.spec.model
-                new_name = f"{name}{model_suffix}"
-                new_object_name = f"{new_name}{ext}"
-                counter = 1
-                while True:
-                    try:
-                        # Try to head the object to see if it exists
-                        client.head_object(namespace, bucket_name, new_object_name)
-                        # If we get here, the object exists
-                        new_object_name = f"{new_name}_{counter}{ext}"
-                        counter += 1
-                    except:
-                        # Object doesn't exist, we can use this name
-                        break
-
-                # Reconstruct the full path
-                return ObjectStorageDetails.get_path(
-                    namespace, bucket_name, new_object_name
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Error checking OCI path existence: {e}. Using original path."
-                )
-                return base_path
-
-    def generate_explanation_report_from_data(self) -> tuple[rc.Block, rc.Block]:
-        if not self.target_cat_col:
-            self.formatted_global_explanation = (
-                self.formatted_global_explanation.rename(
-                    {"Series 1": self.original_target_column},
-                    axis=1,
-                )
+        try:
+            location = ObjectStorageDetails.from_path(base_path, auth=storage_options)
+            client = location.os_client
+            object_base = os.path.splitext(location.filepath)[0] + model_suffix
+            object_name = f"{object_base}{ext}"
+            while True:
+                try:
+                    client.head_object(location.namespace, location.bucket, object_name)
+                except ServiceError as error:
+                    if error.status == 404:
+                        return candidate
+                    raise
+                candidate = f"{model_name}_{counter}{ext}"
+                object_name = f"{object_base}_{counter}{ext}"
+                counter += 1
+        except Exception as error:
+            logger.warning(
+                "Could not check OCI output existence (%s). Using model-specific path %s.",
+                type(error).__name__,
+                candidate,
             )
-            self.formatted_local_explanation.drop(
-                "Series", axis=1, inplace=True
-            )
+            return candidate
 
-        # Create a markdown section for the global explainability
-        global_explanation_section = rc.Block(
-            rc.Heading("Global Explainability", level=2),
-            rc.Text(
-                "The following tables provide the feature attribution for the global explainability."
-            ),
-            rc.DataTable(self.formatted_global_explanation, index=True),
-        )
 
-        blocks = [
-            rc.DataTable(
-                local_ex_df.drop("Series", axis=1),
-                label=s_id if self.target_cat_col else None,
-                index=True,
-            )
-            for s_id, local_ex_df in self.local_explanation.items()
-        ]
-        local_explanation_section = rc.Block(
-            rc.Heading("Local Explanation of Models", level=2),
-            rc.Select(blocks=blocks) if len(blocks) > 1 else blocks[0],
-        )
-        return global_explanation_section, local_explanation_section
+    def generate_explanation_report_from_data(self, normalize_local=False):
+        """Format requested outputs and return only their available report sections."""
+        self._validate_automlx_explanation_mode()
+        global_section = local_section = None
+        if self.spec.generate_global_explanations:
+            if self.formatted_global_explanation is None:
+                frame = pd.DataFrame(self.global_explanation)
+                self.formatted_global_explanation = frame / frame.sum(axis=0) * 100
+            frame = self.formatted_global_explanation
+            if not self.target_cat_col:
+                frame = frame.rename(columns={"Series 1": self.original_target_column})
+                self.formatted_global_explanation = frame
+            if not frame.empty:
+                global_section = rc.Block(
+                    rc.Heading("Global Explainability", level=2),
+                    rc.Text("Feature attribution for global explainability."),
+                    rc.DataTable(frame, index=True),
+                )
+        if self.spec.generate_local_explanations:
+            if self.formatted_local_explanation is None:
+                frames = []
+                for series_id, frame in self.local_explanation.items():
+                    frame = frame.copy()
+                    frame["Series"] = series_id
+                    frames.append(frame)
+                self.formatted_local_explanation = pd.concat(frames) if frames else pd.DataFrame()
+            if not self.target_cat_col:
+                self.formatted_local_explanation = self.formatted_local_explanation.drop(columns="Series", errors="ignore")
+            blocks = []
+            for series_id, frame in self.local_explanation.items():
+                frame = frame.drop(columns="Series", errors="ignore").copy()
+                if ForecastOutputColumns.DATE in frame.columns:
+                    frame = frame.set_index(ForecastOutputColumns.DATE)
+                if normalize_local:
+                    numeric = frame.select_dtypes(include=[np.number]).columns.drop("base_value", errors="ignore")
+                    denominator = frame[numeric].abs().sum(axis=1).replace(0, np.nan)
+                    frame[numeric] = frame[numeric].div(denominator, axis=0) * 100
+                blocks.append(rc.DataTable(frame, label=series_id if self.target_cat_col else None, index=True))
+            if blocks:
+                local_section = rc.Block(
+                    rc.Heading("Local Explanation of Models", level=2),
+                    rc.Select(blocks=blocks) if len(blocks) > 1 else blocks[0],
+                )
+        return global_section, local_section
