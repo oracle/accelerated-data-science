@@ -49,7 +49,5 @@ jobs:
         shell: bash
         run: |
           set -x # print commands that are executed
-          $CONDA/bin/conda init
-          source /home/runner/.bashrc
-          pip install -r test-requirements-operators.txt
+          python -m pip install -r test-requirements-operators.txt
           python -m pytest -v -p no:warnings --durations=5 tests/operators --ignore=tests/operators/forecast

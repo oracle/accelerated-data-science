@@ -13,40 +13,30 @@ class UnivariateForecasterOperatorModel(ForecastOperatorBaseModel, ABC):
         super().__init__(config=config, datasets=datasets)
 
     def explain_model(self):
-        """
-        Explanation logic for univariate model which do not depend on exogenous variables.:
-        - Target gets full weight
-        - All exogenous features get zero weight
-        """
+        """Assign target-only attribution for models without exogenous effects."""
         self.local_explanation = {}
+        self.global_explanation = {}
+        self.formatted_global_explanation = None
+        self.formatted_local_explanation = None
         global_expl = []
-        self.explanations_info = {}
-
-        for series_id, sm in self.models.items():
-            df_orig = self.full_data_dict[series_id]
-            horizon_df = self.get_horizon(df_orig)
+        for series_id in self.models:
+            data = self.full_data_dict[series_id]
             dt_col = self.spec.datetime_column.name
-            target_col = self.original_target_column
-            exog_cols = [c for c in df_orig.columns if c not in {dt_col, target_col}]
-
-            # local explanations
-            local_df = pd.DataFrame(index=horizon_df[dt_col])
-            local_df[target_col] = 1.0
-            for col in exog_cols:
-                local_df[col] = 0.0
-            self.explanations_info[series_id] = local_df
-            local_df["Series"] = series_id
-            local_df.index.rename(self.dt_column_name, inplace=True)
-            self.local_explanation[series_id] = local_df
-
-            # global explanations
-            global_cols = [c for c in df_orig.columns if c not in {dt_col}]
-            global_exp = pd.Series(index=global_cols, name=series_id,
-                                   data=[0.0 if col != target_col else 100.0 for col in global_cols])
-            global_expl.append(global_exp)
-
-        self.formatted_global_explanation = pd.concat(global_expl, axis=1)
-
-        self.formatted_local_explanation = pd.concat(
-            self.local_explanation.values()
-        )
+            target = self.original_target_column
+            if self.spec.generate_local_explanations:
+                frame = pd.DataFrame(index=self.get_horizon(data)[dt_col])
+                for col in data.columns:
+                    if col != dt_col:
+                        frame[col] = 1.0 if col == target else 0.0
+                frame["Series"] = series_id
+                frame.index.rename(self.dt_column_name, inplace=True)
+                self.local_explanation[series_id] = frame
+            if self.spec.generate_global_explanations:
+                global_expl.append(pd.Series(
+                    {col: 100.0 if col == target else 0.0 for col in data.columns if col != dt_col},
+                    name=series_id,
+                ))
+        if global_expl:
+            self.formatted_global_explanation = pd.concat(global_expl, axis=1)
+        if self.local_explanation:
+            self.formatted_local_explanation = pd.concat(self.local_explanation.values())

@@ -1,5 +1,6 @@
 # Copyright (c) 2023 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v 1.0 as shown at https://oss.oracle.com/licenses/upl/
+import json
 import os
 import re
 from pathlib import Path
@@ -21,7 +22,7 @@ from ads.opctl.operator.lowcode.forecast.const import (
 from .model.forecast_datasets import ForecastDatasets
 from .operator_config import ForecastOperatorConfig
 from ads.opctl.operator.lowcode.common.utils import write_data
-from ads.opctl.operator.lowcode.forecast.utils import default_signer
+from ads.opctl.operator.lowcode.forecast.utils import _build_metrics_df, default_signer
 
 
 class ModelEvaluator:
@@ -137,7 +138,7 @@ class ModelEvaluator:
             series_id=None,
     ):
         """
-        Create an isolated operator config for one model backtest.
+        Create an isolated operator config for one model evaluation.
 
         The returned config points to a backtesting output directory, uses the
         candidate model, removes direct input-data definitions, and disables
@@ -147,8 +148,8 @@ class ModelEvaluator:
         ----------
         operator_config : ForecastOperatorConfig
             Source operator configuration.
-        backtest : int
-            Backtest fold index.
+        backtest : int or None
+            Backtest fold index, or None for historical-fit scoring without reports.
         model : str
             Candidate model to evaluate.
         series_id : optional
@@ -160,14 +161,14 @@ class ModelEvaluator:
             A sanitized configuration for the requested backtest run.
         """
         output_dir = operator_config.spec.output_directory.url
-        output_parts = [output_dir, "back_testing"]
-        if series_id is not None:
-            output_parts.append(self._sanitize_path_component(series_id))
-        output_parts.extend([str(model), str(backtest)])
-        output_file_path = "/".join(output_parts)
-
-        if series_id is None or not ObjectStorageDetails.is_oci_path(output_file_path):
-            Path(output_file_path).mkdir(parents=True, exist_ok=True)
+        if backtest is not None:
+            output_parts = [output_dir, "back_testing"]
+            if series_id is not None:
+                output_parts.append(self._sanitize_path_component(series_id))
+            output_parts.extend([str(model), str(backtest)])
+            output_dir = "/".join(output_parts)
+            if series_id is None or not ObjectStorageDetails.is_oci_path(output_dir):
+                Path(output_dir).mkdir(parents=True, exist_ok=True)
 
         backtest_op_config_draft = operator_config.to_dict()
         backtest_spec = backtest_op_config_draft["spec"]
@@ -178,12 +179,16 @@ class ModelEvaluator:
         backtest_spec["generate_report"] = False
         backtest_spec["model"] = model
         backtest_spec["model_kwargs"] = None
-        backtest_spec["output_directory"] = {"url": output_file_path}
+        backtest_spec["output_directory"] = {"url": output_dir}
         backtest_spec["target_category_columns"] = [DataColumns.Series]
         backtest_spec["generate_explanations"] = False
+        backtest_spec["generate_local_explanations"] = False
+        backtest_spec["generate_global_explanations"] = False
         backtest_spec["generate_model_parameters"] = False
         backtest_spec["generate_model_pickle"] = False
         backtest_spec["what_if_analysis"] = None
+        if backtest is None:
+            backtest_spec["previous_output_dir"] = None
 
         cleaned_config = self.remove_none_values(backtest_op_config_draft)
 
@@ -418,7 +423,10 @@ class ModelEvaluator:
                 f"Metric `{metric}` could not be calculated from the backtest results."
             )
 
-        return float(numeric_metrics.mean(axis=1).iloc[0])
+        value = float(numeric_metrics.mean(axis=1).iloc[0])
+        if not np.isfinite(value):
+            raise ValueError(f"Metric `{metric}` is not finite.")
+        return value
 
     def _build_datasets_for_series(
             self,
@@ -476,6 +484,52 @@ class ModelEvaluator:
             series_id=series_id,
         )
 
+    def _score_historical_fits(self, datasets, operator_config, series_id):
+        """Fit each candidate and score their fitted values on shared dates."""
+        from .model.factory import ForecastOperatorModelFactory
+
+        spec = operator_config.spec
+        history = datasets.historical_data.get_data_for_series(series_id)
+        actuals = history.set_index(spec.datetime_column.name)[spec.target_column]
+        actuals.index = pd.to_datetime(actuals.index)
+        actuals = actuals.replace([np.inf, -np.inf], np.nan).dropna()
+        if actuals.empty or not actuals.index.is_unique:
+            return {}, []
+
+        fitted_by_model = {}
+        for model in self.models:
+            try:
+                config = self._create_backtest_operator_config(
+                    operator_config, None, model, series_id=series_id
+                )
+                series_datasets = self._build_datasets_for_series(datasets, config, series_id)
+                candidate = ForecastOperatorModelFactory.get_model(config, series_datasets)
+                forecast, _ = candidate.build_model()
+                fitted = forecast.set_index("Date")["fitted_value"]
+                fitted.index = pd.to_datetime(fitted.index)
+                fitted = fitted.reindex(actuals.index).replace([np.inf, -np.inf], np.nan)
+                if fitted.notna().any():
+                    fitted_by_model[model] = fitted
+            except Exception as e:
+                logger.warning(f"Historical fit failed for {model}, series {series_id}: {e}")
+
+        if not fitted_by_model:
+            return {}, []
+
+        fitted = pd.DataFrame(fitted_by_model).dropna()
+        if fitted.empty:
+            return {}, []
+        scores = {}
+        for model in fitted:
+            try:
+                metrics = _build_metrics_df(
+                    actuals.loc[fitted.index].to_numpy(), fitted[model].to_numpy(), series_id
+                ).rename_axis("metrics").reset_index()
+                scores[model] = self._extract_metric_value(metrics, spec.metric)
+            except (ValueError, KeyError) as e:
+                logger.warning(f"Could not score fitted {model} for series {series_id}: {e}")
+        return scores, [date.isoformat() for date in fitted.index]
+
     def find_best_model_per_series(
             self, datasets: ForecastDatasets, operator_config: ForecastOperatorConfig
     ) -> pd.DataFrame:
@@ -484,9 +538,10 @@ class ModelEvaluator:
 
         Each series is backtested against all candidate models. The selected
         model is the candidate with the lowest average metric across successful
-        folds. If a series produces no successful backtests, Prophet is used as
-        that series fallback. The selection table is written to the configured
-        output directory.
+        folds. If a series produces no successful backtests, evaluate candidate
+        fits on the historical data. Prophet is the fallback when no fitted
+        score is available. Historical-fit scores are written separately from
+        backtest scores.
 
         Parameters
         ----------
@@ -502,6 +557,7 @@ class ModelEvaluator:
             metric averages.
         """
         selection_rows = []
+        historical_fit_rows = []
 
         for series_id in datasets.list_series_ids():
             try:
@@ -520,14 +576,18 @@ class ModelEvaluator:
                 for model, value in metrics.items()
                 if value
             }
-            if avg_backtests_metric:
-                selected_model = min(
-                    avg_backtests_metric, key=avg_backtests_metric.get
+            scores = avg_backtests_metric
+            if not scores:
+                logger.info(
+                    f"No successful backtests for series {series_id}. Scoring candidate historical fits."
                 )
+                scores, scored_dates = self._score_historical_fits(datasets, operator_config, series_id)
+            if scores:
+                selected_model = min(scores, key=scores.get)
             else:
                 selected_model = SupportedModels.Prophet
                 logger.warning(
-                    f"No successful backtests were produced for series {series_id}. Falling back to prophet for that series."
+                    f"No historical-fit scores were available for series {series_id}. Falling back to prophet."
                 )
 
             series_result = {
@@ -535,6 +595,8 @@ class ModelEvaluator:
                 "metric": operator_config.spec.metric,
                 "selected_model": selected_model,
             }
+            if scores and not avg_backtests_metric:
+                historical_fit_rows.append({**series_result, "scored_dates": json.dumps(scored_dates), **scores})
             series_result.update(avg_backtests_metric)
             selection_rows.append(series_result)
 
@@ -549,6 +611,16 @@ class ModelEvaluator:
         write_data(
             data=selection_df,
             filename=backtest_file_full_name,
+            format="csv",
+            storage_options=storage_options,
+        )
+        historical_fits = (
+            pd.DataFrame(historical_fit_rows) if historical_fit_rows
+            else pd.DataFrame(columns=[DataColumns.Series, "metric", "selected_model", "scored_dates"])
+        )
+        write_data(
+            data=historical_fits,
+            filename=os.path.join(output_dir, "series_historical_fit.csv"),
             format="csv",
             storage_options=storage_options,
         )

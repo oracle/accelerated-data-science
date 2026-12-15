@@ -5,7 +5,9 @@
 
 import logging
 import traceback
+from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 import pmdarima as pm
 import report_creator as rc
@@ -183,66 +185,8 @@ class ArimaOperatorModel(ForecastOperatorBaseModel):
             try:
                 # If the key is present, call the "explain_model" method
                 self.explain_model()
-
-                # Convert the global explanation data to a DataFrame
-                global_explanation_df = pd.DataFrame(self.global_explanation)
-
-                self.formatted_global_explanation = (
-                    global_explanation_df / global_explanation_df.sum(axis=0) * 100
-                )
-                self.formatted_global_explanation = (
-                    self.formatted_global_explanation.rename(
-                        {self.spec.datetime_column.name: ForecastOutputColumns.DATE},
-                        axis=1,
-                    )
-                )
-                aggregate_local_explanations = pd.DataFrame()
-                for s_id, local_ex_df in self.local_explanation.items():
-                    local_ex_df_copy = local_ex_df.copy()
-                    local_ex_df_copy["Series"] = s_id
-                    aggregate_local_explanations = pd.concat(
-                        [aggregate_local_explanations, local_ex_df_copy], axis=0
-                    )
-                self.formatted_local_explanation = aggregate_local_explanations
-
-                if not self.target_cat_col:
-                    self.formatted_global_explanation = (
-                        self.formatted_global_explanation.rename(
-                            {"Series 1": self.original_target_column},
-                            axis=1,
-                        )
-                    )
-                    self.formatted_local_explanation.drop(
-                        "Series", axis=1, inplace=True
-                    )
-
-                # Create a markdown section for the global explainability
-                global_explanation_section = rc.Block(
-                    rc.Heading("Global Explanation of Models", level=2),
-                    rc.Text(
-                        "The following tables provide the feature attribution for the global explainability."
-                    ),
-                    rc.DataTable(self.formatted_global_explanation, index=True),
-                )
-
-                blocks = [
-                    rc.DataTable(
-                        local_ex_df.div(local_ex_df.abs().sum(axis=1), axis=0) * 100,
-                        label=s_id if self.target_cat_col else None,
-                        index=True,
-                    )
-                    for s_id, local_ex_df in self.local_explanation.items()
-                ]
-                local_explanation_section = rc.Block(
-                    rc.Heading("Local Explanation of Models", level=2),
-                    rc.Select(blocks=blocks) if len(blocks) > 1 else blocks[0],
-                )
-
-                # Append the global explanation text and section to the "all_sections" list
-                all_sections = all_sections + [
-                    global_explanation_section,
-                    local_explanation_section,
-                ]
+                sections = self.generate_explanation_report_from_data(normalize_local=True)
+                all_sections.extend(section for section in sections if section is not None)
             except Exception as e:
                 logger.warning(f"Failed to generate Explanations with error: {e}.")
                 logger.debug(f"Full Traceback: {traceback.format_exc()}")
@@ -258,6 +202,45 @@ class ArimaOperatorModel(ForecastOperatorBaseModel):
         return (
             model_description,
             other_sections,
+        )
+
+    def _explain_local_series(self, background, series_id, datetime_col_name, explainer=None):
+        from shap import PermutationExplainer
+
+        model_info = self.models[series_id]
+        model = model_info["model"]
+        columns = model_info["predict_component_cols"]
+        horizon = self.datasets.get_horizon_at_series(s_id=series_id)
+        contributions = pd.DataFrame(0.0, index=range(len(horizon)), columns=horizon.columns)
+
+        if len(columns):
+            encoder = model_info["le"]
+            historical_drivers = encoder.transform(background.loc[:, columns].copy())
+            future_drivers = encoder.transform(
+                horizon.set_index(datetime_col_name).loc[:, columns].copy()
+            ).astype(float)
+            base_values = []
+            for step in range(1, len(horizon) + 1):
+                prefix = future_drivers.iloc[:step].copy()
+
+                @lru_cache(maxsize=4096)
+                def predict_scenario(scenario):
+                    prefix.iloc[-1] = scenario
+                    return np.asarray(model.predict(n_periods=step, X=prefix))[-1]
+
+                def predict_at_step(scenarios):
+                    # Each masked row is an alternative for the same forecast step.
+                    return np.array([predict_scenario(tuple(row)) for row in np.asarray(scenarios)])
+
+                step_explainer = PermutationExplainer(predict_at_step, historical_drivers)
+                explanation = step_explainer(future_drivers.iloc[[step - 1]])
+                contributions.loc[step - 1, columns] = explanation.values[0]
+                base_values.append(explanation.base_values[0])
+        else:
+            base_values = model.predict(n_periods=len(horizon))
+
+        self.local_explanation[series_id] = self._format_local_explanation(
+            contributions, base_values, horizon[datetime_col_name], datetime_col_name,
         )
 
     def get_explain_predict_fn(self, series_id):
