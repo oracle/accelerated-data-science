@@ -2,6 +2,25 @@
 Release Notes
 =============
 
+2.16.2
+------
+Release date: Unreleased
+
+* Forecast Operator enhancements:
+
+  * Added independent ``generate_local_explanations`` and ``generate_global_explanations`` controls. Omitted controls inherit ``generate_explanations``; explicit values take precedence.
+  * Improved local feature attributions for ARIMA and tree-based forecasts, including baselines for models trained separately for each forecast horizon.
+
+* Forecast Operator explanation output changes:
+
+  * Prophet local explanations now use permutation SHAP with the existing ``explanations_accuracy_mode`` setting. Global explanations continue to use native Prophet components. Local attribution values can therefore differ from previous releases.
+  * Local SHAP outputs in ``local_explanations.csv`` and ``ForecastResults.get_local_explanations()`` now include a per-row ``base_value``. Adding it to the feature contributions reconstructs the explained model output, subject to approximation and rounding.
+  * Explanations for a timestamp column named ``Date`` now export its feature contribution as ``date_importance``, separately from the forecast timestamp. Consumers of local explanation output should accommodate these additional columns.
+
+* Dependency updates:
+
+  * Raised the minimum Cerberus version to ``1.3.7``.
+
 2.16.1
 ------
 Release date: October 22, 2026
