@@ -2,6 +2,19 @@
 Release Notes
 =============
 
+2.16.2
+------
+Release date: December 18, 2026
+
+* Forecast Operator enhancements:
+
+  * Improved local explanations, including Prophet SHAP support and independent local/global explanation controls.
+  * Local SHAP outputs now include ``base_value`` and export feature contributions for ``Date`` columns as ``date_importance``.
+
+* Dependency updates:
+
+  * Raised the minimum Cerberus version to ``1.3.7``.
+
 2.16.1
 ------
 Release date: October 22, 2026
